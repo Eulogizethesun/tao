@@ -262,10 +262,25 @@ impl<T> Deref for EventLoop<T> {
 ///   rolled back to follow-system by the time the receipt fires, so the
 ///   closure sees the honest state and the JS caller can surface a real Err.
 ///
-/// Pairing is by arrival order, not call identity: a bare completion (native
-/// `set_theme`, window-level setTheme) or a second concurrent receipted JS
-/// call can wake a queued receipt with the other call's verdict — the second
-/// receipt then starves until its command-side timeout. Disclosed limitation;
+/// `false` also fires immediately — never queued — when the bridge call
+/// itself was rejected synchronously (no main-thread Env, e.g. a
+/// worker-thread caller, or a bridge Err, e.g. a stale HAR): such a call can
+/// never produce a deferred completion, and the override is rolled back
+/// before the receipt fires, exactly as for a reported failure.
+///
+/// Pairing is by arrival order, not call identity. The ability-side
+/// completion queue is FIFO with one verdict per notification, so two
+/// concurrent receipted calls each pair with their own completion; the
+/// remaining mispairing sources are (a) a bare completion — the native
+/// `set_theme` / window-level setTheme path, which records a completion
+/// that owns no receipt and pops the queue-head receipt when it is
+/// drained — and (b) a lost completion (a stale HAR that never notifies).
+/// A receipt left unmatched is reclaimed once it outlives a 10s TTL (the
+/// queue is thereby bounded), but mispairing before the TTL remains
+/// possible: the TTL is an age threshold, not a guarantee that a stale
+/// head receipt is reclaimed before the next completion pops it, so a
+/// cadence of calls between 5–10s apart can chain the mispairing
+/// indefinitely. Disclosed limitation;
 /// root fix = a call-id on the setColorMode wire (issue
 /// Eulogizethesun/tauri#264).
 ///
@@ -379,10 +394,12 @@ impl<T> EventLoopWindowTarget<T> {
   /// [`ThemeReceipt`] that the event loop will fire with the deferred
   /// completion verdict (`true` applied / `false` failed).
   ///
-  /// Ordering discipline: the receipt is registered FIRST, then the full
-  /// existing `set_theme` pipeline runs on the same thread — so by the time
-  /// this call returns (and before any completion can be drained), the
-  /// receipt is already queued and can never be missed by a completion.
+  /// Ordering discipline: the full existing `set_theme` pipeline runs FIRST
+  /// on the same thread — on success the receipt is queued before this call
+  /// returns (so it is already in place by the time any later completion is
+  /// drained), and on synchronous rejection the receipt fires `false`
+  /// immediately and is never queued (such a call can never produce a
+  /// deferred completion).
   ///
   /// ## Platform-specific
   ///
