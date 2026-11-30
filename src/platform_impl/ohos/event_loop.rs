@@ -46,9 +46,10 @@ pub(crate) static APP_THEME_OVERRIDE: AtomicU8 = AtomicU8::new(THEME_OVERRIDE_FO
 /// was ACCEPTED ([`set_app_theme`] returned `Ok` — see
 /// [`set_theme_receipt_on_bridge_result`]): a synchronously rejected call can
 /// never produce a deferred completion, so queueing its receipt would strand
-/// it at the queue head forever. Every drained completion (see
-/// [`apply_color_mode_completion`]) pops exactly one receipt — FIFO by
-/// arrival — and fires it with the verdict.
+/// it at the queue head until the TTL reclaims it. Every drained completion
+/// (see [`apply_color_mode_completion`]) pops at most one queued receipt —
+/// FIFO by arrival — and fires it with the verdict (the `None` arm, and a
+/// verdict arriving on an already-empty queue, pop nothing).
 ///
 /// Ownership semantics (the honest boundary, keep in sync with the facade
 /// doc): the pairing is by ARRIVAL ORDER, not by call identity. The
@@ -62,21 +63,30 @@ pub(crate) static APP_THEME_OVERRIDE: AtomicU8 = AtomicU8::new(THEME_OVERRIDE_FO
 /// queue-head receipt with a verdict that receipt's caller does not own
 /// (off by one) — and (b) a LOST completion (a stale HAR that never
 /// delivers `notifySetColorModeSucceeded`, so its queued receipt is
-/// never popped). Root fix for both = a call-id on the setColorMode
+/// never popped) — and (c) a DELAYED completion whose receipt was already
+/// TTL-reclaimed: it pops the next (younger) queued receipt (the path
+/// documented on [`sweep_expired_theme_receipts`]). Root fix for all
+/// three = a call-id on the setColorMode
 /// wire so completions can be matched to their own receipt — future item,
 /// tracked in issue Eulogizethesun/tauri#264.
 ///
 /// Stranded-receipt reclamation (deadline): a receipt whose completion never
-/// arrives — the starved-concurrent form above, or a stale HAR that never
-/// delivers `notifySetColorModeSucceeded` — would otherwise sit at the queue
-/// head indefinitely: the NEXT completion pops it into a receiver the
-/// awaiting command side already dropped, and the receipt belonging to THAT
-/// completion strands in turn (every later setTheme then waits out the full
-/// command-side timeout and the verdict never reaches the current caller).
-/// Each queued entry carries its registration [`Instant`], and every drain
-/// first drops entries older than [`THEME_RECEIPT_TTL`] — silently, because
-/// the send would land in a dropped receiver anyway. Root fix = the same
-/// call-id on the wire (issue #264).
+/// arrives — a stale HAR that never delivers `notifySetColorModeSucceeded`,
+/// or a completion that was mispaired onto a younger receipt (the (a)/(c)
+/// sources above) — stays queued until a later completion mispairs it or the
+/// TTL reclaims it: the NEXT completion pops it into a receiver the
+/// awaiting command side may already have dropped, and the receipt belonging
+/// to THAT completion stays queued in turn (every later setTheme then waits
+/// out the full command-side timeout and the verdict never reaches the
+/// current caller). Each queued entry carries its registration [`Instant`],
+/// and every drain first drops entries older than [`THEME_RECEIPT_TTL`] —
+/// silently, which is exact for the tauri runtime's 5s command timeout (the
+/// receiver is gone by then) but a disclosed loss for a raw-tao consumer
+/// awaiting with a longer or absent timeout (its receiver may still be
+/// live when the entry is swept — see the TTL note below); and a swept
+/// entry's own completion can still arrive later and pop the next (younger)
+/// receipt, the (c) source. Root fix = the same call-id on the wire
+/// (issue #264).
 ///
 /// `Mutex::new` is const (Rust 1.63+, above this crate's 1.74 MSRV), so the
 /// queue needs no LazyLock; poison recovery follows the same
@@ -461,11 +471,14 @@ pub(crate) fn set_app_theme(app: &OpenHarmonyApp, theme: Option<Theme>) -> Resul
 /// deferred ArkTS tick will produce that completion). Bridge NOT accepted →
 /// the call can never produce a deferred completion, so the receipt is fired
 /// `false` directly — after the same FOLLOW rollback the failed-completion
-/// drain performs — and is never queued. That closes the third stranding
-/// form (issue #264 / tao#31 T31-1): a queued-but-completionless receipt
-/// would sit at the queue head, the next completion would pop it into a
-/// dropped receiver, and the NEXT caller's receipt would strand in turn —
-/// every later setTheme waiting out the full command-side timeout.
+/// drain performs — and is never queued. That closes the
+/// synchronously-rejected source (issue #264 / tao#31 T31-1) — ONE of the
+/// sources of a queued-but-completionless receipt; the accepted-but-lost
+/// form (stale HAR accepted, completion never delivered) remains and is
+/// bounded by the TTL, not closed: without this arm a rejected call's
+/// receipt would sit at the queue head, the next completion would pop it
+/// into a dropped receiver, and the NEXT caller's receipt would strand in
+/// turn — every later setTheme waiting out the full command-side timeout.
 pub(crate) fn set_theme_receipt_on_bridge_result(
   bridge_result: Result<(), String>,
   receipt: ThemeReceipt,
@@ -494,10 +507,11 @@ pub(crate) fn set_theme_receipt_on_bridge_result(
 /// completion, because completions are only consumed by
 /// [`apply_color_mode_completion`] at the `MainEvent` dispatch head, which
 /// this thread cannot re-enter mid-call. Registering only after acceptance
-/// (instead of eagerly, before the attempt) is what closes the third
-/// stranding form: a synchronously rejected call never queues a receipt it
-/// can never get a completion for — its receipt is fired `false` directly
-/// by [`set_theme_receipt_on_bridge_result`]. The registration timestamp
+/// (instead of eagerly, before the attempt) is what closes the
+/// synchronously-rejected source: a synchronously rejected call never queues
+/// a receipt it can never get a completion for — its receipt is fired
+/// `false` directly by
+/// [`set_theme_receipt_on_bridge_result`]. The registration timestamp
 /// arms the [`THEME_RECEIPT_TTL`] reclamation.
 pub(crate) fn register_theme_receipt(receipt: ThemeReceipt) {
   let mut queue = THEME_RECEIPTS
@@ -506,10 +520,12 @@ pub(crate) fn register_theme_receipt(receipt: ThemeReceipt) {
   queue.push_back((Instant::now(), receipt));
 }
 
-/// Pops exactly one receipt, FIFO by arrival (`None` when no receipt is
-/// queued). Note that a BARE completion's verdict pops the queue-head
+/// Pops the queue-head receipt when one is queued (`None` when the queue is
+/// empty). Note that a BARE completion's verdict pops the queue-head
 /// receipt all the same — the disclosed off-by-one limitation on
-/// [`THEME_RECEIPTS`]; only the no-completion (`None`) drain pops nothing.
+/// [`THEME_RECEIPTS`]; the `None` arm deliberately does not attempt a pop
+/// (nor does a verdict arriving on an already-empty queue — a verdict pop
+/// and a `None` no-pop are both per-drain, not a pairing guarantee).
 /// Poison recovery matches [`register_theme_receipt`].
 fn pop_theme_receipt() -> Option<ThemeReceipt> {
   let mut queue = THEME_RECEIPTS
@@ -538,9 +554,8 @@ fn sweep_expired_theme_receipts() {
   let reclaimed = before - queue.len();
   if reclaimed > 0 {
     log::debug!(
-      "[tao-ohos] reclaimed {} expired theme receipt(s) — no completion arrived within {:?} (see THEME_RECEIPTS)",
-      reclaimed,
-      THEME_RECEIPT_TTL
+      "[tao-ohos] reclaimed {} unmatched/expired theme receipt(s) — completion may be lost, mispaired, or still pending (see THEME_RECEIPTS)",
+      reclaimed
     );
   }
 }
@@ -579,8 +594,9 @@ fn sweep_expired_theme_receipts() {
 /// receipt channel: a receipted call whose bridge call was ACCEPTED queued a
 /// [`ThemeReceipt`] (via [`set_theme_receipt_on_bridge_result`]; a
 /// synchronously rejected call fires its receipt `false` immediately and
-/// never queues), and EVERY completion carrying a verdict pops exactly one
-/// queued receipt — FIFO by arrival — and fires it with that verdict
+/// never queues), and EVERY completion carrying a verdict pops at most one
+/// queued receipt (the queue-head when one is queued; nothing when the queue
+/// is empty) — FIFO by arrival — and fires it with that verdict
 /// (`true` applied, `false` failed). The pairing is by arrival order, not
 /// call identity. The ability-side completion queue is FIFO too, so two
 /// CONCURRENT receipted JS calls each pair with their own completion; the
@@ -588,10 +604,12 @@ fn sweep_expired_theme_receipts() {
 /// Rust `set_theme` / window-level setTheme paths record completions that
 /// own no receipt, and such a verdict pops the queue-head JS receipt with
 /// a verdict it does not own (the disclosed off-by-one) — and (b) a LOST
-/// completion (a stale HAR that never notifies, leaving its receipt
-/// unreclaimed until [`THEME_RECEIPT_TTL`] — for the tauri 5s command
-/// timeout the caller has already given up by then; see THEME_RECEIPTS).
-/// Root fix for both = call-id on the wire (future item,
+/// completion (a stale HAR that never notifies; its receipt stays queued
+/// until a later completion mispairs it or [`THEME_RECEIPT_TTL`] reclaims
+/// it — for the tauri 5s command timeout the caller has already given up
+/// by then; see THEME_RECEIPTS) — and (c) a DELAYED completion whose
+/// receipt was already TTL-reclaimed: it pops the next (younger) queued
+/// receipt. Root fix for all three = call-id on the wire (future item,
 /// issue #264; see THEME_RECEIPTS). `None` carries no verdict and
 /// deliberately pops nothing, so a queued receipt is only ever woken by a
 /// completion that actually carries one. Failure ordering: the override is
@@ -1282,7 +1300,7 @@ impl<T: 'static> EventLoop<T> {
         );
       }
       // Issue Eulogizethesun/tauri#222: the deferred setColorMode completion
-      // (openharmony-ability COLOR_MODE_COMPLETION slot) is consumed here --
+      // (openharmony-ability COLOR_MODE_COMPLETION queue) is consumed here --
       // the notify legs wake the loop, and an inline poll at the set_theme
       // call site would starve (that call runs ON the ArkTS main thread; see
       // apply_color_mode_completion for the full thread-model rationale).
@@ -3356,8 +3374,10 @@ mod color_mode_completion_tests {
     clear_receipt_queue();
   }
 
-  /// UT for exactly-one-pop: each completion pops exactly one receipt — no
-  /// double-fire within a completion, no leak across completions, queue
+  /// UT for exactly-one-pop: each completion pops exactly one receipt (the
+  /// non-empty-queue scope of this test — an empty-queue verdict or a
+  /// `None` drain pops nothing, covered by the TTL/sync-rejection tests) —
+  /// no double-fire within a completion, no leak across completions, queue
   /// drains one by one.
   ///
   /// # Brief
@@ -3422,13 +3442,14 @@ mod color_mode_completion_tests {
     clear_receipt_queue();
   }
 
-  /// UT for the sync-rejection leg (T31-1 third stranding form, fixed):
+  /// UT for the sync-rejection leg (T31-1 sync-rejection source, fixed):
   /// `set_theme_with_receipt` on a bridge call that was NOT accepted — a UT
   /// process has no ArkTS main-thread env, so `set_app_theme` returns Err,
   /// exactly the "no main thread Env" production arm — must fire the receipt
   /// `false` IMMEDIATELY (after rolling the override back to FOLLOW) and
-  /// never queue it: a queued-but-completionless receipt would strand at the
-  /// queue head and make every later setTheme wait out the full command-side
+  /// never queue it: a queued-but-completionless receipt would sit at the
+  /// queue head until the TTL reclaims it and every later setTheme would
+  /// wait out the full command-side
   /// timeout.
   ///
   /// # Brief
@@ -3541,9 +3562,10 @@ mod color_mode_completion_tests {
   /// UT for the TTL reclamation: a queued receipt whose completion never
   /// arrives must be DROPPED (not fired, not left at the queue head) once
   /// older than [`THEME_RECEIPT_TTL`], while a fresh receipt survives the
-  /// same drain. This is the stale-HAR / starved-concurrent bound: without
-  /// it, every receipted call that misses its completion strands a queue
-  /// entry forever and the next completion mis-pairs.
+  /// same drain. This is the stale-HAR / lost-completion bound: without
+  /// it, every receipted call that misses its completion leaves a queue
+  /// entry stranded (until a later completion mispairs it) and the next
+  /// completion mis-pairs.
   ///
   /// # Brief
   /// 1. lock + clear queue; forge one expired entry (registration

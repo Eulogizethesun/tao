@@ -274,9 +274,12 @@ impl<T> Deref for EventLoop<T> {
 /// remaining mispairing sources are (a) a bare completion — the native
 /// `set_theme` / window-level setTheme path, which records a completion
 /// that owns no receipt and pops the queue-head receipt when it is
-/// drained — and (b) a lost completion (a stale HAR that never notifies).
-/// A receipt left unmatched is reclaimed once it outlives a 10s TTL (the
-/// queue is thereby bounded), but mispairing before the TTL remains
+/// drained — and (b) a lost completion (a stale HAR that never notifies) —
+/// and (c) a delayed completion whose receipt was already TTL-reclaimed:
+/// it pops the next (younger) queued receipt. A receipt left unmatched
+/// stays queued until a later completion mispairs it or the 10s TTL
+/// reclaims it (the queue is thereby bounded), but mispairing before the
+/// TTL remains
 /// possible: the TTL is an age threshold, not a guarantee that a stale
 /// head receipt is reclaimed before the next completion pops it, so a
 /// cadence of calls between 5–10s apart can chain the mispairing
@@ -404,8 +407,9 @@ impl<T> EventLoopWindowTarget<T> {
   /// ## Platform-specific
   ///
   /// - **OHOS:** the deferred ArkTS `setColorMode` tick reports through the
-  ///   completion slot; one queued receipt is popped per drained completion,
-  ///   FIFO by arrival (see [`ThemeReceipt`]).
+  ///   FIFO completion queue; a drained completion that carries a verdict
+  ///   pops the one queue-head receipt (`None` drains and empty-queue
+  ///   verdicts pop nothing) — see [`ThemeReceipt`].
   /// - **All other platforms:** unsupported (no deferred completion exists
   ///   there); the method is absent so callers cannot queue a receipt that
   ///   would never fire.
