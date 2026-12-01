@@ -566,9 +566,9 @@ fn sweep_expired_theme_receipts() {
 /// failed, `None` nothing new). Returns
 /// whether a failure completion rolled [`APP_THEME_OVERRIDE`] back to
 /// FOLLOW. Not pure: besides that store, a verdict completion pops and fires
-/// exactly one queued receipt, and every drain (all arms) first reclaims
-/// TTL-expired receipts — all of it testable without a bridge session (the
-/// tests below serialize on the shared globals).
+/// at most one queued receipt (none when the queue is empty), and every drain
+/// (all arms) first reclaims TTL-expired receipts — all of it testable
+/// without a bridge session (the tests below serialize on the shared globals).
 ///
 /// WHY a drain and not a poll at the call site: the set-color-mode chain —
 /// `set_app_theme` → `ColorModeExt::set_color_mode` (the facade that decodes
