@@ -254,8 +254,8 @@ impl<T> Deref for EventLoop<T> {
 /// macrotask (`setTimeout(0)` in the plugin handler), so the bridge call
 /// itself can only report "accepted", not "applied". The event loop drains the
 /// deferred completion at the start of every `MainEvent` dispatch (the OHOS
-/// `apply_color_mode_completion` drain) and pops one receipt per completion,
-/// FIFO by arrival:
+/// `apply_color_mode_completion` drain) and pops at most one queued receipt
+/// per completion (nothing when the queue is empty), FIFO by arrival:
 ///
 /// - `true` — the deferred ArkTS tick executed the color mode change;
 /// - `false` — the tick reported a failure; the override has already been
