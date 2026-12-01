@@ -4,6 +4,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use openharmony_ability::xcomponent::{Action, MouseButton as OhosMouseButton, TouchEvent};
 use openharmony_ability::{
@@ -16,7 +17,7 @@ use openharmony_ability_plugin_app_control::{AppControlExt, ColorModeExt};
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::error;
 use crate::event::{self, ElementState, Force, StartCause};
-use crate::event_loop::{self, ControlFlow};
+use crate::event_loop::{self, ControlFlow, ThemeReceipt};
 use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState};
 use crate::monitor;
 use crate::window::{self, Theme};
@@ -39,6 +40,73 @@ pub(crate) const THEME_OVERRIDE_LIGHT: u8 = 0;
 pub(crate) const THEME_OVERRIDE_DARK: u8 = 1;
 pub(crate) const THEME_OVERRIDE_FOLLOW: u8 = 2;
 pub(crate) static APP_THEME_OVERRIDE: AtomicU8 = AtomicU8::new(THEME_OVERRIDE_FOLLOW);
+
+/// FIFO queue of deferred set-theme receipts (issue Eulogizethesun/tauri#264,
+/// design D2). A receipt is queued only AFTER the set-color-mode bridge call
+/// was ACCEPTED ([`set_app_theme`] returned `Ok` — see
+/// [`set_theme_receipt_on_bridge_result`]): a synchronously rejected call can
+/// never produce a deferred completion, so queueing its receipt would strand
+/// it at the queue head until the TTL reclaims it. Every drained completion
+/// (see [`apply_color_mode_completion`]) pops at most one queued receipt —
+/// FIFO by arrival — and fires it with the verdict (the `None` arm, and a
+/// verdict arriving on an already-empty queue, pop nothing).
+///
+/// Ownership semantics (the honest boundary, keep in sync with the facade
+/// doc): the pairing is by ARRIVAL ORDER, not by call identity. The
+/// ability-side completion queue is itself FIFO (one verdict per
+/// notification, never merged — `VecDeque` + `pop_front` in
+/// openharmony-ability), so two CONCURRENT receipted JS calls each pair
+/// with their own completion. The remaining mispairing sources are
+/// (a) a BARE completion — the native Rust `set_theme` / window-level
+/// setTheme paths emit completions that carry no receipt; when such a
+/// completion drains while a JS caller's receipt is queued, it pops the
+/// queue-head receipt with a verdict that receipt's caller does not own
+/// (off by one) — and (b) a LOST completion (a stale HAR that never
+/// delivers `notifySetColorModeSucceeded`, so its queued receipt is
+/// never popped) — and (c) a DELAYED completion whose receipt was already
+/// TTL-reclaimed: it pops the next (younger) queued receipt (the path
+/// documented on [`sweep_expired_theme_receipts`]). Root fix for all
+/// three = a call-id on the setColorMode
+/// wire so completions can be matched to their own receipt — future item,
+/// tracked in issue Eulogizethesun/tauri#264.
+///
+/// Stranded-receipt reclamation (deadline): a receipt whose completion never
+/// arrives — a stale HAR that never delivers `notifySetColorModeSucceeded`,
+/// or a completion that was mispaired onto a younger receipt (the (a)/(c)
+/// sources above) — stays queued until a later completion mispairs it or the
+/// TTL reclaims it: the NEXT completion pops it into a receiver the
+/// awaiting command side may already have dropped, and the receipt belonging
+/// to THAT completion stays queued in turn (every later setTheme then waits
+/// out the full command-side timeout and the verdict never reaches the
+/// current caller). Each queued entry carries its registration [`Instant`],
+/// and every drain first drops entries older than [`THEME_RECEIPT_TTL`] —
+/// silently, which is exact for the tauri runtime's 5s command timeout (the
+/// receiver is gone by then) but a disclosed loss for a raw-tao consumer
+/// awaiting with a longer or absent timeout (its receiver may still be
+/// live when the entry is swept — see the TTL note below); and a swept
+/// entry's own completion can still arrive later and pop the next (younger)
+/// receipt, the (c) source. Root fix = the same call-id on the wire
+/// (issue #264).
+///
+/// `Mutex::new` is const (Rust 1.63+, above this crate's 1.74 MSRV), so the
+/// queue needs no LazyLock; poison recovery follows the same
+/// `poisoned.into_inner()` discipline as the test lock below (a receipt
+/// panicking must not wedge the queue for later callers).
+static THEME_RECEIPTS: std::sync::Mutex<VecDeque<(Instant, ThemeReceipt)>> =
+  std::sync::Mutex::new(VecDeque::new());
+
+/// Lifetime of a queued theme receipt before a drain reclaims it (see
+/// [`THEME_RECEIPTS`]). 10s sits above the tauri runtime's 5s command-side
+/// timeout, so for THAT consumer reclamation only starts after the awaiting
+/// caller has already given up — but [`ThemeReceipt`] is public: a raw-tao
+/// consumer that awaits with a timeout above 10s (or without a timeout) can
+/// still have its receipt reclaimed — silently dropped, never fired — while
+/// it waits. The TTL is also an age threshold, not a
+/// before-the-next-completion guarantee: a call cadence inside the TTL can
+/// chain head mispairing indefinitely (the reclaim bounds the queue, it
+/// does not close the mispairing). Root fix = the call-id on the wire
+/// (issue #264).
+pub(crate) const THEME_RECEIPT_TTL: Duration = Duration::from_secs(10);
 
 /// Effective theme (override if set, else system color_mode) encoded for the
 /// ThemeChanged dispatch guard (issue Eulogizethesun/tauri#108). u8 pairs with
@@ -355,7 +423,15 @@ pub(crate) fn cursor_position_from_app(
 /// Shared set_theme: write the global override (so `theme()` immediately
 /// reflects intent) and push the color mode through the MainThreadSync bridge.
 /// Used by both `EventLoopWindowTarget::set_theme` and `Window::set_theme`.
-pub(crate) fn set_app_theme(app: &OpenHarmonyApp, theme: Option<Theme>) {
+///
+/// Returns `Err(reason)` when the bridge call was NOT accepted — no
+/// main-thread Env (e.g. a worker-thread caller: `call_sync` rejects callers
+/// outside the active ArkTS environment) or the bridge call itself returned
+/// an Err (e.g. a stale HAR that does not know `set-color-mode`). The
+/// override has already been stored by then; receipted callers roll it back
+/// via [`set_theme_receipt_on_bridge_result`] before firing `false`, while
+/// bare callers only log (their legacy contract keeps the intent mirror).
+pub(crate) fn set_app_theme(app: &OpenHarmonyApp, theme: Option<Theme>) -> Result<(), String> {
   use openharmony_ability::ColorMode;
   APP_THEME_OVERRIDE.store(
     match theme {
@@ -381,11 +457,196 @@ pub(crate) fn set_app_theme(app: &OpenHarmonyApp, theme: Option<Theme>) {
   let env_cell = openharmony_ability::get_main_thread_env();
   let env_ref = env_cell.borrow();
   if let Some(env) = env_ref.as_ref() {
-    if let Err(e) = app.set_color_mode(env, mode_i32) {
-      log::warn!("set_theme: failed to call set_color_mode: {:?}", e);
-    }
+    app
+      .set_color_mode(env, mode_i32)
+      .map_err(|e| format!("set_color_mode failed: {:?}", e))
   } else {
-    log::warn!("set_theme: main thread Env not available");
+    Err("main thread Env not available".to_string())
+  }
+}
+
+/// The receipted half of `set_theme_with_receipt`, split out so the two
+/// bridge outcomes are unit-testable without a live ArkTS session. Bridge
+/// ACCEPTED → queue the receipt for the next drained completion (the
+/// deferred ArkTS tick will produce that completion). Bridge NOT accepted →
+/// the call can never produce a deferred completion, so the receipt is fired
+/// `false` directly — after the same FOLLOW rollback the failed-completion
+/// drain performs — and is never queued. That closes the
+/// synchronously-rejected source (issue #264 / tao#31 T31-1) — ONE of the
+/// sources of a queued-but-completionless receipt; the accepted-but-lost
+/// form (stale HAR accepted, completion never delivered) remains and is
+/// bounded by the TTL, not closed: without this arm a rejected call's
+/// receipt would sit at the queue head, the next completion would pop it
+/// into a dropped receiver, and the NEXT caller's receipt would strand in
+/// turn — every later setTheme waiting out the full command-side timeout.
+pub(crate) fn set_theme_receipt_on_bridge_result(
+  bridge_result: Result<(), String>,
+  receipt: ThemeReceipt,
+) {
+  match bridge_result {
+    Ok(()) => register_theme_receipt(receipt),
+    Err(reason) => {
+      log::error!(
+        "[tao-ohos] set_theme bridge call not accepted — rolling the theme override back to follow-system and firing the receipt false: {}",
+        reason
+      );
+      APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+      // Same ordering as the failed-completion drain: the receipt (the JS
+      // caller's failure signal) fires only after the honest rolled-back
+      // state is already in effect.
+      receipt(false);
+    }
+  }
+}
+
+/// Queues one receipt for the NEXT drained completion (issue
+/// Eulogizethesun/tauri#264, design D2). Called by
+/// `EventLoopWindowTarget::set_theme_with_receipt` AFTER
+/// [`set_app_theme`] reports the bridge call ACCEPTED, on the same thread —
+/// the registration is synchronous and can never be overtaken by a
+/// completion, because completions are only consumed by
+/// [`apply_color_mode_completion`] at the `MainEvent` dispatch head, which
+/// this thread cannot re-enter mid-call. Registering only after acceptance
+/// (instead of eagerly, before the attempt) is what closes the
+/// synchronously-rejected source: a synchronously rejected call never queues
+/// a receipt it can never get a completion for — its receipt is fired
+/// `false` directly by
+/// [`set_theme_receipt_on_bridge_result`]. The registration timestamp
+/// arms the [`THEME_RECEIPT_TTL`] reclamation.
+pub(crate) fn register_theme_receipt(receipt: ThemeReceipt) {
+  let mut queue = THEME_RECEIPTS
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  queue.push_back((Instant::now(), receipt));
+}
+
+/// Pops the queue-head receipt when one is queued (`None` when the queue is
+/// empty). Note that a BARE completion's verdict pops the queue-head
+/// receipt all the same — the disclosed off-by-one limitation on
+/// [`THEME_RECEIPTS`]; the `None` arm deliberately does not attempt a pop
+/// (nor does a verdict arriving on an already-empty queue — a verdict pop
+/// and a `None` no-pop are both per-drain, not a pairing guarantee).
+/// Poison recovery matches [`register_theme_receipt`].
+fn pop_theme_receipt() -> Option<ThemeReceipt> {
+  let mut queue = THEME_RECEIPTS
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  queue.pop_front().map(|(_, receipt)| receipt)
+}
+
+/// Drops queued receipts whose [`THEME_RECEIPT_TTL`] expired (see
+/// [`THEME_RECEIPTS`] for why they must not linger at the queue head). Runs
+/// at the head of EVERY drain — including the `None` arm — so a loop that
+/// sees no completions at all (a stale HAR) still keeps the queue bounded.
+/// Dropping rather than firing is correct: for the tauri runtime's 5s
+/// command timeout the expired receipt's receiver was already dropped by
+/// the timed-out command side (a raw-tao consumer with a longer wait can
+/// still lose a live receipt — see the TTL note). "No verdict to deliver"
+/// holds only while no completion ever arrives for that receipt: a late
+/// completion still pops the NEXT (younger) queued receipt — the disclosed
+/// arrival-order mispairing.
+fn sweep_expired_theme_receipts() {
+  let mut queue = THEME_RECEIPTS
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  let before = queue.len();
+  queue.retain(|(registered_at, _)| registered_at.elapsed() < THEME_RECEIPT_TTL);
+  let reclaimed = before - queue.len();
+  if reclaimed > 0 {
+    log::debug!(
+      "[tao-ohos] reclaimed {} unmatched/expired theme receipt(s) — completion may be lost, mispaired, or still pending (see THEME_RECEIPTS)",
+      reclaimed
+    );
+  }
+}
+
+/// Issue Eulogizethesun/tauri#222 drain leg: applies ONE deferred setColorMode
+/// completion (the `openharmony_ability::take_color_mode_completion()` queue —
+/// FIFO, one verdict per notification; `Some(true)` executed, `Some(false)`
+/// failed, `None` nothing new). Returns
+/// whether a failure completion rolled [`APP_THEME_OVERRIDE`] back to
+/// FOLLOW. Not pure: besides that store, a verdict completion pops and fires
+/// at most one queued receipt (none when the queue is empty), and every drain
+/// (all arms) first reclaims TTL-expired receipts — all of it testable
+/// without a bridge session (the tests below serialize on the shared globals).
+///
+/// WHY a drain and not a poll at the call site: the set-color-mode chain —
+/// `set_app_theme` → `ColorModeExt::set_color_mode` (the facade that decodes
+/// `SetColorModeResponse`, plugin-app-control lib.rs) →
+/// `BridgeMainThread::call_sync` — runs ON the ArkTS N-API main thread. The
+/// run_loop callbacks execute there (so `get_main_thread_env()` is `Some`;
+/// see the exit arm below), the `call_sync` Env-identity check
+/// (openharmony-ability bridge/mod.rs) rejects callers outside the active
+/// ArkTS environment, and worker callers are exactly what
+/// `call_sync_from_worker` exists for — set-color-mode does not use it. The
+/// ArkTS handler defers the actual `setColorMode` with `setTimeout(0)`, a
+/// LATER macrotask that cannot run while this synchronous dispatch blocks the
+/// main thread — an inline bounded poll would starve it and turn every
+/// `set_theme` into a false Err. So the completion is consumed here, at the
+/// start of every MainEvent dispatch (both notify legs wake the loop, so the
+/// drain runs promptly after the deferred tick reports). Consequence for
+/// BARE calls (no receipt): the JS caller still sees the bridge's
+/// accepted=true → Ok for this call; a failure surfaces as the error log
+/// plus the override rollback. RECEIPTED calls (`set_theme_with_receipt`)
+/// get the real verdict through the receipt channel below instead.
+///
+/// Issue Eulogizethesun/tauri#264 (design D2) extends the drain with the
+/// receipt channel: a receipted call whose bridge call was ACCEPTED queued a
+/// [`ThemeReceipt`] (via [`set_theme_receipt_on_bridge_result`]; a
+/// synchronously rejected call fires its receipt `false` immediately and
+/// never queues), and EVERY completion carrying a verdict pops at most one
+/// queued receipt (the queue-head when one is queued; nothing when the queue
+/// is empty) — FIFO by arrival — and fires it with that verdict
+/// (`true` applied, `false` failed). The pairing is by arrival order, not
+/// call identity. The ability-side completion queue is FIFO too, so two
+/// CONCURRENT receipted JS calls each pair with their own completion; the
+/// remaining mispairing sources are (a) a BARE completion — the native
+/// Rust `set_theme` / window-level setTheme paths record completions that
+/// own no receipt, and such a verdict pops the queue-head JS receipt with
+/// a verdict it does not own (the disclosed off-by-one) — and (b) a LOST
+/// completion (a stale HAR that never notifies; its receipt stays queued
+/// until a later completion mispairs it or [`THEME_RECEIPT_TTL`] reclaims
+/// it — for the tauri 5s command timeout the caller has already given up
+/// by then; see THEME_RECEIPTS) — and (c) a DELAYED completion whose
+/// receipt was already TTL-reclaimed: it pops the next (younger) queued
+/// receipt. Root fix for all three = call-id on the wire (future item,
+/// issue #264; see THEME_RECEIPTS). `None` carries no verdict and
+/// deliberately pops nothing, so a queued receipt is only ever woken by a
+/// completion that actually carries one. Failure ordering: the override is
+/// rolled back to FOLLOW FIRST and the receipt fires afterwards — the JS
+/// caller learns of the failure only once the honest (rolled-back) state is
+/// already in effect. The receipt closure itself owns its send-failure
+/// swallowing (the awaiting command side times out and drops its receiver:
+/// a normal outcome), so firing it here cannot panic.
+pub(crate) fn apply_color_mode_completion(completion: Option<bool>) -> bool {
+  // Reclaim TTL-expired receipts on every arm: the None arm pops no verdict
+  // receipt, but a stale-HAR loop with zero completions still needs the
+  // queue bounded (see THEME_RECEIPTS).
+  sweep_expired_theme_receipts();
+  match completion {
+    Some(false) => {
+      log::error!(
+        "[tao-ohos] setColorMode failed on the deferred ArkTS tick — rolling the theme override back to follow-system"
+      );
+      APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+      // AFTER the rollback: the receipt is the JS caller's failure signal,
+      // and it must observe the already-rolled-back override.
+      if let Some(receipt) = pop_theme_receipt() {
+        receipt(false);
+      }
+      true
+    }
+    // Applied: the override already reflects the intent — hand the deferred
+    // caller its success.
+    Some(true) => {
+      if let Some(receipt) = pop_theme_receipt() {
+        receipt(true);
+      }
+      false
+    }
+    // Nothing new since the last drain: no verdict, no receipt wake, no
+    // override change.
+    None => false,
   }
 }
 
@@ -1038,6 +1299,14 @@ impl<T: 'static> EventLoop<T> {
           }
         );
       }
+      // Issue Eulogizethesun/tauri#222: the deferred setColorMode completion
+      // (openharmony-ability COLOR_MODE_COMPLETION queue) is consumed here --
+      // the notify legs wake the loop, and an inline poll at the set_theme
+      // call site would starve (that call runs ON the ArkTS main thread; see
+      // apply_color_mode_completion for the full thread-model rationale).
+      // A reported failure rolls APP_THEME_OVERRIDE back to FOLLOW so
+      // theme() stops reporting an intent the system never applied.
+      apply_color_mode_completion(openharmony_ability::take_color_mode_completion());
       for (ohos_win_id, status) in openharmony_ability::drain_pending_window_status() {
         let ohos_win_id = ohos_win_id as i64;
         let mirror = {
@@ -1295,7 +1564,7 @@ impl<T: 'static> EventLoop<T> {
           Self::apply_blur(&event_loop_cell, window_id);
           LAST_FOCUSED_WINDOW_ID.store(0, Ordering::Relaxed);
         }
-        MainEvent::ConfigChanged { .. } => {
+        MainEvent::ConfigChanged(config) => {
           // Configuration changes are app-level (EnvironmentCallback), not tied to a
           // specific window. Broadcast to every live window like ThemeChanged
           // below (scale is app-global on OHOS; WINDOW_MIRRORS covers main +
@@ -1312,12 +1581,43 @@ impl<T: 'static> EventLoop<T> {
           // content rect then (the same pre-geometry degradation the Resized
           // path tolerates).
           // #180 (design D8): the broadcast is edge-guarded -- a bitwise-equal
-          // scale repeat (ConfigChanged storms that leave scale untouched)
-          // forwards nothing, first event forwards (0-bits reads as
-          // unseeded). Mirrors the ThemeChanged guard below; the two edge
+          // repeat (ConfigChanged storms that leave the effective scale
+          // untouched) forwards nothing, first event forwards (0-bits reads
+          // as unseeded). Mirrors the ThemeChanged guard below; the two edge
           // detectors are independent.
-          let scale = app.scale();
-          if scale_should_forward(scale as f64) {
+          //
+          // S1-061 fix wave (config-driven edge + composite payload): the
+          // pre-fix guard keyed on `app.scale()` alone -- the live NDK
+          // `GetDefaultDisplayScaledDensity` display value -- which no
+          // user-reachable setting moves (round-4..7 device evidence: the
+          // `显示大小` setting changes VPR only; the `字体大小` setting
+          // changes this event's Configuration only), so the guard swallowed
+          // every real change and `onScaleChanged` never fired. The edge key
+          // and the payload are now the composite
+          // `app.scale() * config.font_size_scale`: the density leg keeps
+          // the original payload source, the font-scale leg reads the
+          // ARRIVED Configuration (not re-queried), so font-size changes
+          // forward. Divergence disclosed: `Window::scale_factor()` keeps
+          // returning the bare display density (upstream tao contract keeps
+          // font size out of scale_factor, and flipping the getter would
+          // couple every LogicalSize conversion to the font setting), so
+          // the event reports the composite while later reads report the
+          // density. Still not covered (remains disclosed): `显示大小` /
+          // VPR changes forward nothing -- neither leg moves. The debug
+          // line below is the fix-wave probe: one line per dispatched
+          // ConfigChanged carrying both legs plus the decision,
+          // separating the "NDK source value never moves" / "NAPI
+          // callback never arrived" hypotheses the round-7 zero-probe
+          // could not.
+          let font_scale = config.font_size_scale;
+          let density = app.scale() as f64;
+          let composite = density * font_scale;
+          let forward = scale_should_forward(composite);
+          debug!(
+            "ConfigChanged: font_size_scale={}, app.scale()={}, composite={}, forward={}",
+            font_scale, density, composite, forward
+          );
+          if forward {
             let app_rect = app.content_rect();
             for wid in live_window_ids() {
               let inner = app.inner_rect_for(wid);
@@ -1333,7 +1633,7 @@ impl<T: 'static> EventLoop<T> {
                   window_id: window::WindowId(WindowId(wid)),
                   event: event::WindowEvent::ScaleFactorChanged {
                     new_inner_size: &mut size,
-                    scale_factor: scale as _,
+                    scale_factor: composite,
                   },
                 }
               );
@@ -1594,7 +1894,29 @@ impl<T: 'static> EventLoopWindowTarget<T> {
   }
 
   pub fn set_theme(&self, theme: Option<Theme>) {
-    set_app_theme(&self.app, theme);
+    // Bare call (no receipt): keep the legacy contract — the intent mirror
+    // stands even when the bridge call is rejected; log the reason only.
+    if let Err(reason) = set_app_theme(&self.app, theme) {
+      log::warn!("[tao-ohos] set_theme: bridge call not accepted (bare, intent kept): {}", reason);
+    }
+  }
+
+  /// Issue Eulogizethesun/tauri#264 (design D2): [`Self::set_theme`] plus a
+  /// receipt the runtime handed over for the deferred completion. Run the
+  /// full existing `set_theme` pipeline first, then hand its result and the
+  /// receipt to [`set_theme_receipt_on_bridge_result`]: the receipt is
+  /// queued only when the bridge call was ACCEPTED (same thread, so it is
+  /// queued before any completion can possibly be drained — the drain runs
+  /// at the `MainEvent` dispatch head, [`apply_color_mode_completion`],
+  /// which this synchronous call cannot re-enter), and is fired `false`
+  /// immediately — override rolled back — when the call was rejected
+  /// synchronously (no main-thread Env / bridge Err; that call can never
+  /// produce a completion). The pre-existing [`Self::set_theme`] keeps its
+  /// exact no-receipt behavior (its own completion owns no receipt — but a
+  /// drained bare completion still pops the queue-head receipt of any
+  /// queued waiter, the off-by-one mispairing source (a) above).
+  pub fn set_theme_with_receipt(&self, theme: Option<Theme>, receipt: ThemeReceipt) {
+    set_theme_receipt_on_bridge_result(set_app_theme(&self.app, theme), receipt);
   }
 }
 
@@ -2772,5 +3094,533 @@ mod cursor_untracked_tests {
     );
     // Steady state: the latch stays tripped (the production steady state
     // after any untracked read).
+  }
+}
+
+// Issue Eulogizethesun/tauri#222 — appended at file end, keeps existing line
+// numbers. apply_color_mode_completion touches exactly two process globals:
+// the APP_THEME_OVERRIDE store (rollback arm) and the THEME_RECEIPTS queue
+// (pop-and-fire on verdict completions, TTL reclamation on every drain), so
+// both arms are testable without a bridge session. APP_THEME_OVERRIDE is a
+// process global with no other test-side writer today; these tests serialize
+// on a dedicated lock and restore FOLLOW so a future theme UT starts clean.
+#[cfg(test)]
+mod color_mode_completion_tests {
+  use super::*;
+
+  static APP_THEME_OVERRIDE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+  fn lock_override() -> std::sync::MutexGuard<'static, ()> {
+    APP_THEME_OVERRIDE_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+  }
+
+  #[test]
+  fn ut_color_mode_failure_completion_rolls_override_back_to_follow() {
+    let _guard = lock_override();
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_DARK, Ordering::Relaxed);
+    assert!(apply_color_mode_completion(Some(false)));
+    assert_eq!(
+      APP_THEME_OVERRIDE.load(Ordering::Relaxed),
+      THEME_OVERRIDE_FOLLOW,
+      "a reported failure must stop theme() reporting an intent the system never applied"
+    );
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+  }
+
+  #[test]
+  fn ut_color_mode_success_and_empty_completions_leave_override_alone() {
+    let _guard = lock_override();
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_LIGHT, Ordering::Relaxed);
+    // Success: the override already reflects the intent — untouched.
+    assert!(!apply_color_mode_completion(Some(true)));
+    assert_eq!(
+      APP_THEME_OVERRIDE.load(Ordering::Relaxed),
+      THEME_OVERRIDE_LIGHT
+    );
+    // Nothing new since the last drain: untouched.
+    assert!(!apply_color_mode_completion(None));
+    assert_eq!(
+      APP_THEME_OVERRIDE.load(Ordering::Relaxed),
+      THEME_OVERRIDE_LIGHT
+    );
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+  }
+
+  // ---- Issue Eulogizethesun/tauri#264 (design D2) receipt-channel tests ----
+  // THEME_RECEIPTS is a process global exactly like APP_THEME_OVERRIDE, so
+  // every test below runs under the same APP_THEME_OVERRIDE_TEST_LOCK and
+  // clears the queue on entry (idempotent reset: a previously failed run
+  // must not leak receipts into the next test's FIFO assertions).
+
+  fn clear_receipt_queue() {
+    THEME_RECEIPTS
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .clear();
+  }
+
+  fn pending_receipt_count() -> usize {
+    THEME_RECEIPTS
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .len()
+  }
+
+  /// UT for the D2 failure leg: one failure completion pops the queued
+  /// receipt exactly once, fires it with `false`, and does so AFTER the
+  /// override rollback.
+  ///
+  /// # Brief
+  /// 1. lock + clear queue; override := DARK.
+  /// 2. register one receipt recording (verdict, override-at-fire).
+  /// 3. drain Some(false): return true, receipt fired exactly once with
+  ///    false, override-at-fire already FOLLOW, final override FOLLOW.
+  #[test]
+  fn ut_theme_receipt_failure_fires_false_after_rollback() {
+    let _guard = lock_override();
+    clear_receipt_queue();
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_DARK, Ordering::Relaxed);
+    let fired: std::sync::Arc<std::sync::Mutex<Vec<(bool, u8)>>> =
+      std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&fired);
+    register_theme_receipt(Box::new(move |applied| {
+      sink
+        .lock()
+        .unwrap()
+        .push((applied, APP_THEME_OVERRIDE.load(Ordering::Relaxed)));
+    }));
+
+    assert!(apply_color_mode_completion(Some(false)));
+    let fired = fired.lock().unwrap();
+    assert_eq!(
+      fired.len(),
+      1,
+      "one failure completion must fire the receipt exactly once"
+    );
+    assert_eq!(
+      fired[0].0, false,
+      "the receipt must carry the failure verdict"
+    );
+    assert_eq!(
+      fired[0].1, THEME_OVERRIDE_FOLLOW,
+      "the rollback must land BEFORE the receipt fires (JS learns of the failure only after the honest state is restored)"
+    );
+    drop(fired);
+    assert_eq!(
+      APP_THEME_OVERRIDE.load(Ordering::Relaxed),
+      THEME_OVERRIDE_FOLLOW
+    );
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+    clear_receipt_queue();
+  }
+
+  /// UT for the D2 success leg: one success completion pops the queued
+  /// receipt with `true` and leaves the override untouched.
+  ///
+  /// # Brief
+  /// 1. lock + clear queue; override := LIGHT.
+  /// 2. register one receipt recording (verdict, override-at-fire).
+  /// 3. drain Some(true): return false, receipt fired exactly once with
+  ///    true, override still LIGHT at fire time and afterwards.
+  #[test]
+  fn ut_theme_receipt_success_fires_true_keeps_override() {
+    let _guard = lock_override();
+    clear_receipt_queue();
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_LIGHT, Ordering::Relaxed);
+    let fired: std::sync::Arc<std::sync::Mutex<Vec<(bool, u8)>>> =
+      std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&fired);
+    register_theme_receipt(Box::new(move |applied| {
+      sink
+        .lock()
+        .unwrap()
+        .push((applied, APP_THEME_OVERRIDE.load(Ordering::Relaxed)));
+    }));
+
+    assert!(!apply_color_mode_completion(Some(true)));
+    let fired = fired.lock().unwrap();
+    assert_eq!(
+      fired.len(),
+      1,
+      "one success completion must fire the receipt exactly once"
+    );
+    assert_eq!(
+      fired[0].0, true,
+      "the receipt must carry the success verdict"
+    );
+    assert_eq!(
+      fired[0].1, THEME_OVERRIDE_LIGHT,
+      "a success completion must not touch the override"
+    );
+    drop(fired);
+    assert_eq!(
+      APP_THEME_OVERRIDE.load(Ordering::Relaxed),
+      THEME_OVERRIDE_LIGHT
+    );
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+    clear_receipt_queue();
+  }
+
+  /// UT for the bare-completion regression guard: with no receipt queued, a
+  /// failure completion keeps the exact legacy behavior (rollback only, no
+  /// wake) and the queue stays empty — the drain must not conjure or retain
+  /// a phantom receipt.
+  ///
+  /// # Brief
+  /// 1. lock + clear queue; override := DARK; register nothing.
+  /// 2. drain Some(false): return true, override FOLLOW, queue len 0.
+  #[test]
+  fn ut_theme_receipt_failure_without_receipt_keeps_legacy_rollback() {
+    let _guard = lock_override();
+    clear_receipt_queue();
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_DARK, Ordering::Relaxed);
+
+    assert!(apply_color_mode_completion(Some(false)));
+    assert_eq!(
+      APP_THEME_OVERRIDE.load(Ordering::Relaxed),
+      THEME_OVERRIDE_FOLLOW
+    );
+    assert_eq!(
+      pending_receipt_count(),
+      0,
+      "a bare completion must not create or retain a receipt"
+    );
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+    clear_receipt_queue();
+  }
+
+  /// UT for the None leg: a drain carrying no completion must neither wake
+  /// nor drop the queued receipt — it stays pending for a later verdict (no
+  /// false wake).
+  ///
+  /// # Brief
+  /// 1. lock + clear queue; register one receipt.
+  /// 2. drain None twice: both return false, the receipt never fires and
+  ///    stays queued (len 1) after each drain.
+  #[test]
+  fn ut_theme_receipt_none_completion_leaves_receipt_pending() {
+    let _guard = lock_override();
+    clear_receipt_queue();
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+    let fired: std::sync::Arc<std::sync::Mutex<Vec<bool>>> =
+      std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&fired);
+    register_theme_receipt(Box::new(move |applied| {
+      sink.lock().unwrap().push(applied);
+    }));
+
+    assert!(!apply_color_mode_completion(None));
+    assert!(
+      fired.lock().unwrap().is_empty(),
+      "a None drain must not wake the queued receipt"
+    );
+    assert_eq!(
+      pending_receipt_count(),
+      1,
+      "a None drain must not drop the queued receipt"
+    );
+    assert!(!apply_color_mode_completion(None));
+    assert!(fired.lock().unwrap().is_empty());
+    assert_eq!(pending_receipt_count(), 1);
+
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+    clear_receipt_queue();
+  }
+
+  /// UT for FIFO pairing: two receipts registered in order pair with two
+  /// completions in completion order — first-queued fires first, the second
+  /// stays pending until its own completion.
+  ///
+  /// # Brief
+  /// 1. lock + clear queue; override := DARK; register receipts 0 and 1
+  ///    (each records its index + verdict into one shared log).
+  /// 2. drain Some(false): only receipt 0 fires with false.
+  /// 3. drain Some(true): only receipt 1 fires with true.
+  #[test]
+  fn ut_theme_receipt_fifo_pairs_receipts_in_completion_order() {
+    let _guard = lock_override();
+    clear_receipt_queue();
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_DARK, Ordering::Relaxed);
+    let fired: std::sync::Arc<std::sync::Mutex<Vec<(usize, bool)>>> =
+      std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    for receipt_index in 0..2usize {
+      let sink = std::sync::Arc::clone(&fired);
+      register_theme_receipt(Box::new(move |applied| {
+        sink.lock().unwrap().push((receipt_index, applied));
+      }));
+    }
+
+    assert!(apply_color_mode_completion(Some(false)));
+    assert_eq!(
+      fired.lock().unwrap().as_slice(),
+      &[(0usize, false)],
+      "the first completion must wake the FIRST-queued receipt only"
+    );
+
+    assert!(!apply_color_mode_completion(Some(true)));
+    assert_eq!(
+      fired.lock().unwrap().as_slice(),
+      &[(0usize, false), (1usize, true)],
+      "the second completion must wake the second-queued receipt with the success verdict"
+    );
+
+    assert_eq!(
+      APP_THEME_OVERRIDE.load(Ordering::Relaxed),
+      THEME_OVERRIDE_FOLLOW
+    );
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+    clear_receipt_queue();
+  }
+
+  /// UT for exactly-one-pop: each completion pops exactly one receipt (the
+  /// non-empty-queue scope of this test — an empty-queue verdict or a
+  /// `None` drain pops nothing, covered by the TTL/sync-rejection tests) —
+  /// no double-fire within a completion, no leak across completions, queue
+  /// drains one by one.
+  ///
+  /// # Brief
+  /// 1. lock + clear queue; override := DARK; register receipts 0/1/2 into
+  ///    one shared log.
+  /// 2. drain Some(true) twice: after each, exactly one new fire and the
+  ///    pending count drops 3 -> 2 -> 1.
+  /// 3. drain Some(false): receipt 2 fires with false, queue empty, override
+  ///    rolled back; every receipt fired exactly once in total.
+  #[test]
+  fn ut_theme_receipt_each_completion_pops_exactly_one() {
+    let _guard = lock_override();
+    clear_receipt_queue();
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_DARK, Ordering::Relaxed);
+    let fired: std::sync::Arc<std::sync::Mutex<Vec<(usize, bool)>>> =
+      std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    for receipt_index in 0..3usize {
+      let sink = std::sync::Arc::clone(&fired);
+      register_theme_receipt(Box::new(move |applied| {
+        sink.lock().unwrap().push((receipt_index, applied));
+      }));
+    }
+
+    assert!(!apply_color_mode_completion(Some(true)));
+    assert_eq!(
+      fired.lock().unwrap().as_slice(),
+      &[(0usize, true)],
+      "the first completion must pop exactly one receipt"
+    );
+    assert_eq!(pending_receipt_count(), 2);
+
+    assert!(!apply_color_mode_completion(Some(true)));
+    assert_eq!(
+      fired.lock().unwrap().as_slice(),
+      &[(0usize, true), (1usize, true)],
+      "the second completion must pop exactly one more receipt"
+    );
+    assert_eq!(pending_receipt_count(), 1);
+
+    assert!(apply_color_mode_completion(Some(false)));
+    assert_eq!(
+      fired.lock().unwrap().as_slice(),
+      &[(0usize, true), (1usize, true), (2usize, false)],
+      "the third completion must pop the last receipt with the failure verdict"
+    );
+    assert_eq!(pending_receipt_count(), 0);
+
+    let fired = fired.lock().unwrap();
+    for receipt_index in 0..3usize {
+      assert_eq!(
+        fired.iter().filter(|(i, _)| *i == receipt_index).count(),
+        1,
+        "receipt {receipt_index} must fire exactly once (no double-fire, no leak)"
+      );
+    }
+    drop(fired);
+    assert_eq!(
+      APP_THEME_OVERRIDE.load(Ordering::Relaxed),
+      THEME_OVERRIDE_FOLLOW
+    );
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+    clear_receipt_queue();
+  }
+
+  /// UT for the sync-rejection leg (T31-1 sync-rejection source, fixed):
+  /// `set_theme_with_receipt` on a bridge call that was NOT accepted — a UT
+  /// process has no ArkTS main-thread env, so `set_app_theme` returns Err,
+  /// exactly the "no main thread Env" production arm — must fire the receipt
+  /// `false` IMMEDIATELY (after rolling the override back to FOLLOW) and
+  /// never queue it: a queued-but-completionless receipt would sit at the
+  /// queue head until the TTL reclaims it and every later setTheme would
+  /// wait out the full command-side
+  /// timeout.
+  ///
+  /// # Brief
+  /// 1. lock + clear queue; override := LIGHT (a prior intent).
+  /// 2. build a bare EventLoopWindowTarget (no ArkTS env → Err path).
+  /// 3. set_theme_with_receipt(Some(Dark), probe): receipt fired exactly
+  ///    once with false; override-at-fire already FOLLOW (rollback before
+  ///    fire); final override FOLLOW; queue stays empty (0).
+  /// 4. a later completion wakes nobody (no queued receipt).
+  #[test]
+  fn ut_set_theme_with_receipt_sync_rejection_fires_false_and_never_queues() {
+    let _guard = lock_override();
+    clear_receipt_queue();
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_LIGHT, Ordering::Relaxed);
+    let target = EventLoopWindowTarget::<()> {
+      app: OpenHarmonyApp::new(),
+      bridge_executor: BridgeExecutor::new(),
+      exit: Cell::new(false),
+      _marker: PhantomData,
+    };
+    let fired: std::sync::Arc<std::sync::Mutex<Vec<(bool, u8)>>> =
+      std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&fired);
+    target.set_theme_with_receipt(
+      Some(Theme::Dark),
+      Box::new(move |applied| {
+        sink
+          .lock()
+          .unwrap()
+          .push((applied, APP_THEME_OVERRIDE.load(Ordering::Relaxed)));
+      }),
+    );
+
+    let fired = fired.lock().unwrap();
+    assert_eq!(
+      fired.as_slice(),
+      &[(false, THEME_OVERRIDE_FOLLOW)],
+      "a synchronously rejected call must fire false immediately, after the FOLLOW rollback"
+    );
+    drop(fired);
+    assert_eq!(
+      APP_THEME_OVERRIDE.load(Ordering::Relaxed),
+      THEME_OVERRIDE_FOLLOW,
+      "the intent must be rolled back — theme() must stop reporting a change that never reached the bridge"
+    );
+    assert_eq!(
+      pending_receipt_count(),
+      0,
+      "the receipt must NOT be queued — a rejected call can never produce a deferred completion"
+    );
+    assert!(!apply_color_mode_completion(Some(true)));
+    assert_eq!(pending_receipt_count(), 0);
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+    clear_receipt_queue();
+  }
+
+  /// UT for the accepted leg of the split-out dispatch helper: `Ok(())`
+  /// queues the receipt (fires nobody) and the next verdict completion
+  /// wakes it — the register-after-accept discipline that keeps the
+  /// eager-registration guarantee: by the time the call returns, the receipt
+  /// is already queued, before any completion can be drained.
+  ///
+  /// # Brief
+  /// 1. lock + clear queue; override := DARK.
+  /// 2. set_theme_receipt_on_bridge_result(Ok(()), probe): queued (len 1),
+  ///    not fired, override untouched.
+  /// 3. drain Some(true): receipt fires exactly once with true, override
+  ///    still DARK at fire time; queue empty.
+  #[test]
+  fn ut_set_theme_receipt_on_accepted_bridge_result_queues_for_completion() {
+    let _guard = lock_override();
+    clear_receipt_queue();
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_DARK, Ordering::Relaxed);
+    let fired: std::sync::Arc<std::sync::Mutex<Vec<(bool, u8)>>> =
+      std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&fired);
+    set_theme_receipt_on_bridge_result(
+      Ok(()),
+      Box::new(move |applied| {
+        sink
+          .lock()
+          .unwrap()
+          .push((applied, APP_THEME_OVERRIDE.load(Ordering::Relaxed)));
+      }),
+    );
+
+    assert_eq!(
+      pending_receipt_count(),
+      1,
+      "an accepted bridge call must queue the receipt before the call returns (registration is eager, not drain-time)"
+    );
+    assert!(
+      fired.lock().unwrap().is_empty(),
+      "queueing must not fire the receipt"
+    );
+
+    assert!(!apply_color_mode_completion(Some(true)));
+    let fired = fired.lock().unwrap();
+    assert_eq!(
+      fired.as_slice(),
+      &[(true, THEME_OVERRIDE_DARK)],
+      "the completion wakes the receipt with the success verdict and the applied override state"
+    );
+    drop(fired);
+    assert_eq!(pending_receipt_count(), 0);
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+    clear_receipt_queue();
+  }
+
+  /// UT for the TTL reclamation: a queued receipt whose completion never
+  /// arrives must be DROPPED (not fired, not left at the queue head) once
+  /// older than [`THEME_RECEIPT_TTL`], while a fresh receipt survives the
+  /// same drain. This is the stale-HAR / lost-completion bound: without
+  /// it, every receipted call that misses its completion leaves a queue
+  /// entry stranded (until a later completion mispairs it) and the next
+  /// completion mis-pairs.
+  ///
+  /// # Brief
+  /// 1. lock + clear queue; forge one expired entry (registration
+  ///    timestamp pushed past the TTL) plus one fresh entry.
+  /// 2. drain None (the arm that pops no verdict receipt): expired entry
+  ///    reclaimed (len 1), fresh receipt not fired.
+  /// 3. drain Some(true): the fresh receipt fires with true.
+  #[test]
+  fn ut_theme_receipt_ttl_sweep_reclaims_only_expired_entries() {
+    let _guard = lock_override();
+    clear_receipt_queue();
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_LIGHT, Ordering::Relaxed);
+    let expired_fired: std::sync::Arc<std::sync::Mutex<Vec<bool>>> =
+      std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let expired_sink = std::sync::Arc::clone(&expired_fired);
+    {
+      let mut queue = THEME_RECEIPTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      queue.push_back((
+        Instant::now() - THEME_RECEIPT_TTL - Duration::from_secs(1),
+        Box::new(move |applied| {
+          expired_sink.lock().unwrap().push(applied);
+        }),
+      ));
+    }
+    let fresh_fired: std::sync::Arc<std::sync::Mutex<Vec<bool>>> =
+      std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fresh_sink = std::sync::Arc::clone(&fresh_fired);
+    register_theme_receipt(Box::new(move |applied| {
+      fresh_sink.lock().unwrap().push(applied);
+    }));
+
+    assert_eq!(pending_receipt_count(), 2);
+    // The None arm: no verdict pops, but the expired entry is reclaimed.
+    assert!(!apply_color_mode_completion(None));
+    assert_eq!(
+      pending_receipt_count(),
+      1,
+      "the TTL-expired entry must be reclaimed on a None drain; the fresh entry must survive"
+    );
+    assert!(
+      expired_fired.lock().unwrap().is_empty(),
+      "reclamation drops the expired receipt — firing it would deliver a made-up verdict"
+    );
+    assert!(fresh_fired.lock().unwrap().is_empty());
+
+    assert!(!apply_color_mode_completion(Some(true)));
+    assert_eq!(
+      fresh_fired.lock().unwrap().as_slice(),
+      &[true],
+      "the fresh receipt still pairs with its own completion"
+    );
+    assert_eq!(pending_receipt_count(), 0);
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+    clear_receipt_queue();
   }
 }

@@ -226,6 +226,115 @@ pub(crate) fn drain_destroy_confirmations() -> Vec<i64> {
   )
 }
 
+/// Failure twin of [`DESTROY_CONFIRMATIONS`] (issue Eulogizethesun/tauri#255):
+/// destroy requests this process issued through [`Window::close`] that FAILED
+/// -- (b) the window's bridge client is unavailable, so the request never
+/// left this process, and (c) the async `destroy_window` resolve returned
+/// Err, i.e. the request DID reach the bridge and the ArkTS handler ran and
+/// failed. (a) A window with no
+/// OHOS id (`window_id == None`) is a defensive leg (unreachable today: every
+/// `Window::new` branch assigns an id before the `Window` exists) — there is
+/// no id to enqueue, so that path stays a log-only failure -- the embedding
+/// runtime can observe the None id directly at its initiate site
+/// (`WindowExtOpenHarmony::window_id()`), which is where its in-flight close
+/// guard lives.
+///
+/// The embedding runtime (tauri-runtime-wry) drains this queue through
+/// [`drain_destroy_failures`] and uses it to clear the in-flight close guard
+/// it set before dispatching, so a failed destroy does not make the next
+/// USER-initiated `CloseRequested` be misread as the destruction loopback
+/// (which would skip the app-facing dispatch and tear down accounting for a
+/// window that is still alive). tao itself announces nothing: no Event variant
+/// is added -- the failure is "accounted, not announced" and the runtime owns
+/// the guard (design D3 keeps tao's failed resolve silent on the event lane).
+/// Enqueue happens on the caller's thread for (b) (wherever `close()` was
+/// called), and for (c) inside the spawned future on the bridge executor --
+/// or, if the queued future is discarded before it can run
+/// ([`drop_pending_window_ops`]: handle drop, spawn rollback), at discard time
+/// via the future's [`DestroyAccountingGuard`] Drop guard; the drain
+/// runs on the embedding runtime's thread -- hence the mutex. One RECORD per
+/// failed attempt: a window whose close fails repeatedly enqueues one entry
+/// per attempt (the runtime's drain side ignores ids with no live guard --
+/// its no-op path).
+pub(crate) static DESTROY_FAILURES: std::sync::LazyLock<std::sync::Mutex<Vec<i64>>> =
+  std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+pub(crate) fn enqueue_destroy_failure(window_id: i64) {
+  DESTROY_FAILURES
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .push(window_id);
+}
+
+/// Drains the failure twin of the destroy-confirmation queue: the OHOS window
+/// ids whose `close()`-dispatched `destroy-window` bridge call failed (bridge
+/// client unavailable, the async resolve returned Err, or the future discarded
+/// before running -- see [`DESTROY_FAILURES`]). Consuming read: each enqueued
+/// RECORD is returned exactly once; a window that fails `close()` repeatedly
+/// enqueues one record per attempt (ids without a live in-flight guard are
+/// ignored by the drain side — its no-op path). Exported for the embedding
+/// runtime (tauri-runtime-wry), which pairs it with
+/// its own in-flight close guard; tao never drains it itself.
+pub fn drain_destroy_failures() -> Vec<i64> {
+  std::mem::take(
+    &mut *DESTROY_FAILURES
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner()),
+  )
+}
+
+/// tao#31 review T31-5: a queued destroy future that is DISCARDED before it
+/// can run must still perform leg (c)'s accounting. `Window::close` wraps its
+/// future in one of these: the future disarms the guard as soon as it starts
+/// executing (its own terminal arms — Ok confirmation / Err failure — do
+/// their own enqueue+wake), so a normally-run future never double-accounts;
+/// dropping the future while still armed — `drop_pending_window_ops`
+/// discarded the unspawned queue entry (handle drop, spawn rollback) —
+/// performs the same enqueue_destroy_failure + wake that leg (b) performs,
+/// so the runtime's in-flight close guard is cleared on the discard path
+/// too. A future dropped while suspended mid-await leaves NO record — the
+/// guard disarms at the future's head, so its Drop is a no-op and nothing
+/// enqueues: that is the same stale-guard residual as a never-polled
+/// future (the runtime-side in-flight close guard for the id lingers until
+/// teardown). Covering the cancel path would mean disarming only after a
+/// terminal arm (with a once-flag so the Drop and the terminal arm do not
+/// double-account) — not taken here.
+struct DestroyAccountingGuard {
+  window_id: i64,
+  armed: bool,
+  app: OpenHarmonyApp,
+}
+
+impl DestroyAccountingGuard {
+  fn new(window_id: i64, app: OpenHarmonyApp) -> Self {
+    Self {
+      window_id,
+      armed: true,
+      app,
+    }
+  }
+
+  /// Disarm (called at the head of the future, before any await): from here
+  /// on the terminal arms of the future own their own accounting. Consuming
+  /// `self` with `armed` cleared makes the imminent Drop a no-op.
+  fn disarm(mut self) {
+    self.armed = false;
+  }
+}
+
+impl Drop for DestroyAccountingGuard {
+  fn drop(&mut self) {
+    if self.armed {
+      log::info!(
+        "[tao-ohos] destroy future for window {} discarded before running — accounting the failure via the Drop guard (handle dropped or spawn rolled back)",
+        self.window_id
+      );
+      enqueue_destroy_failure(self.window_id);
+      self.app.create_waker().wake();
+    }
+  }
+}
+
 /// Writes the per-window focused bit (#173) through [`WINDOW_MIRRORS`].
 /// A miss (unknown id, or the mirror already unregistered because the
 /// `Window` was dropped) is silently skipped -- same tolerance as the
@@ -578,6 +687,17 @@ pub(crate) struct Window {
   min_inner_height: AtomicU32,
   max_inner_width: AtomicU32,
   max_inner_height: AtomicU32,
+  /// Title cache: the `title()` read-back for the `set_title` intent.
+  /// OHOS has no synchronous title query (the ArkTS LocalStorage 'title'
+  /// slot is write-only from tao), so the getter reads this app-owned cache
+  /// — the same "app-owned local mirror" family as `decorations`. NOT
+  /// seeded from the builder title: creation never displays it on OHOS
+  /// (it only serves as the label fallback for a spawned UIAbility
+  /// instance or a SubWindow when no explicit label was set), so a seeded
+  /// cache would report a title the title bar never showed. None until
+  /// the first `set_title` → `title()` returns the empty string
+  /// (pre-fix behavior for unset windows).
+  title: std::sync::Mutex<Option<String>>,
 }
 
 /// OHOS `WindowStatusType` (API 11+) — the system's window mode, reported via
@@ -1138,6 +1258,7 @@ impl Window {
       min_inner_height: AtomicU32::new(constraint_px(constraints.min_height)),
       max_inner_width: AtomicU32::new(constraint_px(constraints.max_width)),
       max_inner_height: AtomicU32::new(constraint_px(constraints.max_height)),
+      title: std::sync::Mutex::new(None),
     };
 
     // Register the state mirror so the event loop drain can apply
@@ -1715,6 +1836,10 @@ impl Window {
     // OHOS setWindowTitle (API 15, Promise form). Main window + sub-windows
     // both support title text. Only visible when decorations enabled (decorEnabled=true).
     // Icon is NOT changeable at runtime.
+    // Cache the intent for `title()`: even when the dispatch below fails, the
+    // cache reflects what the app last asked for (app-owned intent mirror,
+    // same family as the decorations bit).
+    *self.title.lock().expect("title cache poisoned") = Some(title.to_string());
     if let Some(window_id) = self.window_id {
       let Some(client) = self.bridge_client("set_title") else {
         return;
@@ -1897,10 +2022,13 @@ impl Window {
     }
   }
 
-  /// Destroys the OS-level window: sub-windows call `destroyWindow`.
-  /// The main (UIAbility) window is system-managed: the bridge's
+  /// Destroys the OS-level window: SubWindow sub-windows AND spawned
+  /// UIAbility-kind instances (id > 0) call `destroyWindow` — both flavors
+  /// take the executable path below. Only the id-0 main window is
+  /// system-managed: the bridge's
   /// `destroy-window` handler rejects window id 0, so for the main window
-  /// this is a rejected fire-and-forget (logged as a warning) — the ability
+  /// this is a rejected fire-and-forget — the failure is WARNED and ACCOUNTED
+  /// (see below), not merely logged — the ability
   /// is terminated by the system, not by an in-app close. Fire-and-forget
   /// through the bridge executor, same as the other async window operations.
   ///
@@ -1909,30 +2037,90 @@ impl Window {
   /// synthesizes `Event::WindowEvent::Destroyed` (design D2 channel (a)) --
   /// the deterministic confirmation for the embedding runtime's
   /// confirmation-driven accounting, covering the paths where the ArkTS
-  /// notifyWindowClose loopback cannot fire. A failed resolve stays silent
-  /// (design D3: failure = no event, the caller keeps its accounting).
+  /// notifyWindowClose loopback cannot fire. A failed resolve stays silent on
+  /// the event lane (design D3: failure = no event, the caller keeps its
+  /// accounting) but is ACCOUNTED: issue Eulogizethesun/tauri#255 -- the id
+  /// goes into [`DESTROY_FAILURES`] (the failure twin of the confirmation
+  /// queue) and the loop is woken, so the runtime can drain it and clear the
+  /// in-flight close guard it set before dispatching (otherwise the next
+  /// USER-initiated CloseRequested is misread as the destruction loopback).
+  /// The bridge-client-unavailable leg accounts the same way, on the
+  /// caller's thread; the no-OHOS-id
+  /// leg is log-only (nothing to key the record on -- see the arm below).
+  ///
+  /// Residual boundary of that accounting (disclosed, not fixed -- issue
+  /// Eulogizethesun/tauri#255 review): the future discarded before it can
+  /// run ([`drop_pending_window_ops`]: `Drop for Window`, or the
+  /// `start_ui_ability` Err rollback in `Window::new`) IS covered — its
+  /// [`DestroyAccountingGuard`] Drop performs the enqueue+wake at discard
+  /// time. What remains uncovered: leg (c)'s future spawned onto the bridge
+  /// executor but never POLLED — a runtime that wedges after spawn (bridge
+  /// never recovers AND the executor never runs again -- an app-level wedged
+  /// state) leaves the stale in-flight close guard in place — and, same
+  /// family, a future POLLED once and then cancelled mid-await: the guard
+  /// disarms at the future's head, so the cancellation enqueues nothing
+  /// (under-account, see [`DestroyAccountingGuard`]). In both cases the
+  /// next USER-initiated CloseRequested is still misread as the destruction
+  /// loopback. Guard-clearing is therefore "once the executor runs the
+  /// future to a terminal arm (or discards it before running)", not
+  /// unconditional at call time.
   pub fn close(&self) {
-    if let Some(window_id) = self.window_id {
-      let Some(client) = self.bridge_client("close") else {
-        return;
-      };
-      let app = self.app.clone();
-      self.spawn_or_queue(async move {
-        match client.destroy_window(window_id).await {
-          Ok(()) => {
-            enqueue_destroy_confirmation(window_id);
-            app.create_waker().wake();
-          }
-          Err(e) => {
-            log::warn!(
-              "close: destroy_window failed for window {}: {:?}",
-              window_id,
-              e
-            );
-          }
+    let Some(window_id) = self.window_id else {
+      // Failure leg (a) — DEFENSIVE, unreachable today: every `Window::new`
+      // branch assigns an id before the `Window` exists (bootstrap 0,
+      // `next_window_id`, or the `create_os_window` pre-allocation); a
+      // synchronous failure returns Err and never constructs a `Window`, and
+      // the async spawn failure rolls back with the id already assigned. The
+      // arm stays because `window_id` is an `Option` the runtime can observe
+      // at its initiate site (WindowExtOpenHarmony::window_id()) and close()
+      // must stay total: nothing was dispatched and there is no id to key a
+      // DESTROY_FAILURES record on (0 is the main window's REAL id, so no
+      // sentinel is safe).
+      log::warn!(
+        "close: no OHOS id (defensive arm, unreachable today) — nothing dispatched"
+      );
+      return;
+    };
+    let Some(client) = self.bridge_client("close") else {
+      // Failure leg (b): bridge client unavailable. The shared degradation
+      // warn (bridge_client_cached_or_refetch) fired debounced; this leg is
+      // accounted per attempt, ON THE CALLER'S THREAD, so the runtime's
+      // in-flight close guard is cleared even when the bridge never comes
+      // back.
+      enqueue_destroy_failure(window_id);
+      self.app.create_waker().wake();
+      return;
+    };
+    let app = self.app.clone();
+    // T31-5: arm the discard guard BEFORE queueing — if this future is
+    // dropped before it can run (drop_pending_window_ops: handle drop or
+    // spawn rollback), its Drop performs the failure accounting the Err arm
+    // would have performed.
+    let guard = DestroyAccountingGuard::new(window_id, self.app.clone());
+    self.spawn_or_queue(async move {
+      // The future is executing: its own terminal arms (Ok confirmation /
+      // Err failure, both enqueue+wake) own the accounting from here.
+      guard.disarm();
+      match client.destroy_window(window_id).await {
+        Ok(()) => {
+          enqueue_destroy_confirmation(window_id);
+          app.create_waker().wake();
         }
-      });
-    }
+        Err(e) => {
+          // Failure leg (c): the async resolve failed. Warn AND account
+          // (issue Eulogizethesun/tauri#255): the runtime drains the id and
+          // clears its in-flight close guard, so the next USER close is not
+          // misread as the destruction loopback. Still no event (D3).
+          log::warn!(
+            "close: destroy_window failed for window {}: {:?}",
+            window_id,
+            e
+          );
+          enqueue_destroy_failure(window_id);
+          app.create_waker().wake();
+        }
+      }
+    });
   }
 
   /// Whether the app holds focus — an app-level (per-UIAbility-stage) bit,
@@ -2715,11 +2903,23 @@ impl Window {
   }
 
   pub fn set_theme(&self, theme: Option<Theme>) {
-    set_app_theme(&self.app, theme);
+    // Bare call (no receipt): keep the legacy contract — the intent mirror
+    // stands even when the bridge call is rejected; log the reason only.
+    if let Err(reason) = set_app_theme(&self.app, theme) {
+      log::warn!("[tao-ohos] set_theme: bridge call not accepted (bare, intent kept): {}", reason);
+    }
   }
 
   pub fn title(&self) -> String {
-    String::new()
+    // Cache-on-set read-back: OHOS has no synchronous title query. The cache
+    // carries the last set_title intent; None until the first set returns the
+    // empty string (the pre-fix return for never-titled windows).
+    self
+      .title
+      .lock()
+      .expect("title cache poisoned")
+      .clone()
+      .unwrap_or_default()
   }
 
   #[cfg(feature = "rwh_04")]
@@ -3386,6 +3586,7 @@ mod tests {
       runtime: BridgeExecutor::new(),
       mirror: mirror.clone(),
       decorations: AtomicBool::new(true),
+      title: std::sync::Mutex::new(None),
       transparent: false,
       always_on_top: AtomicBool::new(false),
       decoration_flags: AtomicU8::new(15),
@@ -3448,6 +3649,7 @@ mod tests {
       runtime: BridgeExecutor::new(),
       mirror: mirror.clone(),
       decorations: AtomicBool::new(true),
+      title: std::sync::Mutex::new(None),
       transparent: false,
       always_on_top: AtomicBool::new(false),
       decoration_flags: AtomicU8::new(15),
@@ -3504,6 +3706,7 @@ mod tests {
       runtime: BridgeExecutor::new(),
       mirror: mirror.clone(),
       decorations: AtomicBool::new(true),
+      title: std::sync::Mutex::new(None),
       transparent: false,
       always_on_top: AtomicBool::new(false),
       decoration_flags: AtomicU8::new(15),
@@ -3572,6 +3775,7 @@ mod tests {
       runtime: BridgeExecutor::new(),
       mirror: Arc::new(WindowStateMirror::new(true)),
       decorations: AtomicBool::new(true),
+      title: std::sync::Mutex::new(None),
       transparent: false,
       always_on_top: AtomicBool::new(false),
       decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
@@ -3657,6 +3861,7 @@ mod tests {
       runtime: BridgeExecutor::new(),
       mirror: Arc::new(WindowStateMirror::new(true)),
       decorations: AtomicBool::new(true),
+      title: std::sync::Mutex::new(None),
       transparent: false,
       always_on_top: AtomicBool::new(false),
       decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
@@ -4007,5 +4212,48 @@ mod fmt_tests {
   fn os_error_display_writes_message() {
     assert_eq!(format!("{}", OsError), "OpenHarmony OS Error");
     assert_eq!(format!("{:?}", OsError), "OsError"); // Debug derive
+  }
+}
+
+// DESTROY_FAILURES (issue Eulogizethesun/tauri#255) — appended at file end,
+// keeps existing line numbers. The queue is a process global shared with any
+// close() call in the binary; these tests serialize on a dedicated lock so a
+// drain assertion only ever sees its own enqueues (same discipline as
+// WINDOW_MIRRORS_TEST_LOCK).
+#[cfg(test)]
+mod destroy_failure_tests {
+  use super::{drain_destroy_failures, enqueue_destroy_failure};
+  use std::sync::Mutex;
+
+  static DESTROY_FAILURES_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+  fn lock() -> std::sync::MutexGuard<'static, ()> {
+    DESTROY_FAILURES_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+  }
+
+  #[test]
+  fn destroy_failures_enqueue_then_drain_returns_fifo_and_consumes() {
+    let _guard = lock();
+    // Defensive isolation: whatever an earlier (non-serialized) close() left
+    // behind is drained away before the assertion window opens.
+    let _ = drain_destroy_failures();
+    enqueue_destroy_failure(41);
+    enqueue_destroy_failure(43);
+    // FIFO: the queue preserves enqueue order; the consumer handles each
+    // id independently (no pairing or cross-id ordering contract beyond
+    // the queue's own order).
+    assert_eq!(drain_destroy_failures(), vec![41, 43]);
+    // Consuming read: each failure is returned exactly once.
+    assert!(drain_destroy_failures().is_empty());
+  }
+
+  #[test]
+  fn destroy_failures_drain_on_untouched_queue_returns_empty() {
+    let _guard = lock();
+    // Serialized against the enqueue test, so this observes either the
+    // cold-start empty queue or the post-drain empty queue.
+    assert!(drain_destroy_failures().is_empty());
   }
 }
