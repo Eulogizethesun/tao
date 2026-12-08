@@ -265,6 +265,14 @@ pub struct WindowAttributes {
   /// ## Platform-specific:
   ///
   /// **Android / iOS:** Unsupported.
+  ///
+  /// - **OHOS:** Creation-time `focused` is ignored. OpenHarmony has no
+  ///   "create unfocused but still focusable" expression, so the window keeps
+  ///   its system-default focusability (keyboard events and input-method
+  ///   binding work). To make the window persistently unfocusable, call
+  ///   [`Window::set_focusable`] with `false` after creation. Note that
+  ///   [`Window::set_focus`] cannot transfer a sub-window's input focus (it
+  ///   only raises the window).
   pub focused: bool,
 
   /// Whether the window should be focusable or not.
@@ -272,6 +280,9 @@ pub struct WindowAttributes {
   /// ## Platform-specific:
   ///
   /// **Android / iOS:** Unsupported.
+  ///
+  /// - **OHOS:** Not consumed at creation time. Use [`Window::set_focusable`]
+  ///   at runtime for persistent focusability control.
   pub focusable: bool,
 
   /// Prevents the window contents from being captured by other apps.

@@ -551,8 +551,8 @@ pub(crate) fn dispatch_or_queue_op(window_id: i64, op: PendingWindowOp) {
 /// in the setters ran BEFORE the queue check, so a seed fired while the
 /// client was not yet resolvable (the #184 early-init state) returned early
 /// and nothing ever entered [`PENDING_WINDOW_OPS`] -- the build()-tail
-/// creation seeds (always_on_top / fullscreen / maximized / focusable /
-/// decoration flags / size limits) were permanently lost, and the handshake
+/// creation seeds (always_on_top / fullscreen / maximized / decoration
+/// flags / size limits) were permanently lost, and the handshake
 /// drain had nothing to replay. The op body re-resolves through the captured
 /// app handle at replay (a non-blocking RwLock read) and spawns the async
 /// bridge call on the executor; a still-unresolvable client degrades to a
@@ -860,21 +860,6 @@ struct CreationAttrPlan {
   /// Replay `set_maximized(true)` (default `false`, so only a builder
   /// `true` fires).
   maximized: bool,
-  /// Replay the upstream "not initially focused" semantic
-  /// (`attributes.focused == false`). Upstream consumes `focused` as a
-  /// creation-time don't-focus marker (windows `MARKER_DONT_FOCUS` /
-  /// linux `accept_focus(focusable && focused)`), never as a `set_focus()`
-  /// call. The attribute default is `focused: true`, and tauri's window
-  /// config `focus` (default true, settable false) is forwarded by
-  /// runtime-wry into attributes -- so both "never specified" and "explicitly
-  /// true" hit the differ-from-default no-op, while `false` maps to
-  /// `set_focusable(false)` (#174 made setFocusable effective on every
-  /// window) -- the PERSISTENT `accept_focus(false)` semantic: gtk-aligned
-  /// (the window stays unfocusable), deliberately diverging from Windows'
-  /// create-unfocused-but-still-focusable. A presence-based `set_focus()`
-  /// would fire on every window creation and violate the spec's
-  /// zero-extra-traffic scenario.
-  no_initial_focus: bool,
 }
 
 /// #168 (design D1): compute the seed/replay plan. Every field is
@@ -943,7 +928,6 @@ fn creation_attr_plan(
     resize_by_drag: if !attrs.resizable { Some(false) } else { None },
     fullscreen: attrs.fullscreen.clone(),
     maximized: attrs.maximized,
-    no_initial_focus: !attrs.focused,
   }
 }
 
@@ -1351,11 +1335,13 @@ impl Window {
     }
 
     // #168 (design D1): seed/replay the remaining creation-time attrs
-    // (always_on_top + decoration_flags seeding, fullscreen/maximized/focused
+    // (always_on_top + decoration_flags seeding, fullscreen/maximized
     // replay). Everything funnels through the pending-ops queue, so a window
     // whose creation handshake is pending holds them until the handshake
-    // settles. `visible`/`window_icon`/`preferred_theme` stay unconsumed by
-    // design (facade disclosure, specs/ohos-platform-limitations).
+    // settles. `focused`/`focusable`, `visible`/`window_icon`/
+    // `preferred_theme` stay unconsumed by design (facade disclosure,
+    // specs/ohos-platform-limitations; runtime `set_focusable` is the only
+    // focusability control).
     win.seed_creation_attrs(&window_attrs);
 
     Ok(win)
@@ -1454,7 +1440,8 @@ impl Window {
   /// replayed FIFO by [`drain_ready_pending_window_ops`] (zero new
   /// machinery), while an already-ready window applies them inline. The plan
   /// is computed by [`creation_attr_plan`]: only attrs that differ from their
-  /// default produce a command.
+  /// default produce a command. Exception: `focused` is NOT a dispatch leg --
+  /// it only emits a one-shot diagnostic (see the tail of this function).
   fn seed_creation_attrs(&self, attrs: &window::WindowAttributes) {
     // Issue Eulogizethesun/tauri#238 (design D7): a UIAbility-kind window
     // created with button-seed attrs (minimizable/maximizable/closable
@@ -1569,11 +1556,25 @@ impl Window {
     } else if plan.maximized {
       self.set_maximized(true);
     }
-    // focused: upstream never calls set_focus() from the attribute (see
-    // [`CreationAttrPlan::no_initial_focus`]) -- only the explicit
-    // "don't focus on creation" leg replays, through set_focusable(false).
-    if plan.no_initial_focus {
-      self.set_focusable(false);
+    // focused: upstream never calls set_focus() from the attribute, and the
+    // OHOS backend does not consume the creation-time focus intent either --
+    // the window keeps its system-default focusability (keyboard events and
+    // IME binding intact). Persistent unfocusability is the explicit runtime
+    // `set_focusable(false)` API's business, not a creation attr. The
+    // attribute default is `true`, so only an explicit `false` reaches here
+    // (builder `focused(false)` and the tauri config `focus: false` forwarded
+    // by runtime-wry); emit a single searchable info line, exactly once per
+    // created window (this function runs once at the build() tail, and the
+    // pending-op replay lives in set_focusable, which never calls back here).
+    if !attrs.focused {
+      // window_id is always Some on this path: Window::new only seeds an
+      // already-created window (both creation branches resolve an id first).
+      if let Some(window_id) = self.window_id {
+        log::info!(
+          "[tao-ohos] creation attrs focused(false) is ignored for window {}: OpenHarmony has no create-unfocused-but-focusable expression, so the window stays focusable (keyboard events and IME work); call set_focusable(false) after creation if you need a persistently unfocusable window",
+          window_id
+        );
+      }
     }
   }
 
@@ -1996,9 +1997,10 @@ impl Window {
       // the WindowManager hilog.debug success line.
       let Some(client) = self.bridge_client("set_focusable") else {
         // PR review fix T1: the client check ran before the queue check, so a
-        // seed (or runtime call) in the bridge-unavailable state never
-        // entered PENDING_WINDOW_OPS -- the creation-time no_initial_focus
-        // seed was permanently lost. Defer with a replay-time resolution.
+        // runtime call in the bridge-unavailable state never entered
+        // PENDING_WINDOW_OPS -- it would have been permanently lost. Defer
+        // with a replay-time resolution. (Creation-time focused is NOT a
+        // seed anymore: seed_creation_attrs never routes here.)
         self.spawn_or_queue_deferred("set_focusable", move |client| async move {
           if let Err(e) = client.set_window_focusable(window_id, focusable).await {
             log::warn!(
@@ -3289,10 +3291,6 @@ mod tests {
       "default fullscreen must not replay"
     );
     assert!(!plan.maximized, "default maximized must not replay");
-    assert!(
-      !plan.no_initial_focus,
-      "default focused(true) must not seed a focusable flip"
-    );
 
     openharmony_ability::register_pending_ui_ability(HELD_ID);
     assert!(!openharmony_ability::is_window_ready(HELD_ID));
@@ -3405,10 +3403,6 @@ mod tests {
         "default fullscreen must not replay"
       );
       assert!(!plan.maximized, "default maximized must not replay");
-      assert!(
-        !plan.no_initial_focus,
-        "default focused(true) must not seed a focusable flip"
-      );
     }
   }
 
@@ -3907,6 +3901,117 @@ mod tests {
     openharmony_ability::unregister_pending_ui_ability(DEFAULT_ID);
     drop_pending_window_ops(SEED_ID);
     drop_pending_window_ops(DEFAULT_ID);
+  }
+
+  /// UT for the creation-time focus revert: `focused:false` carries NO
+  /// creation leg any more. With the creation handshake pending and the bridge
+  /// client unresolvable, `seed_creation_attrs` must leave
+  /// `PENDING_WINDOW_OPS` without an entry for the window -- pre-revert the
+  /// creation-time focus leg queued a `set_focusable(false)` op here. The
+  /// window now stays OS-focusable (keyboard events and IME binding intact);
+  /// persistent unfocusability belongs to the explicit runtime
+  /// `set_focusable` API only.
+  #[test]
+  fn ut_creation_seed_focused_false_queues_no_focus_op() {
+    const FOCUS_ID: i64 = i64::MAX - 38;
+    // Idempotent reset so a previously failed run cannot leak registry state
+    // that would pin this id as "not ready" or hold stale ops.
+    openharmony_ability::unregister_pending_ui_ability(FOCUS_ID);
+    drop_pending_window_ops(FOCUS_ID);
+    openharmony_ability::register_pending_ui_ability(FOCUS_ID);
+    assert!(!openharmony_ability::is_window_ready(FOCUS_ID));
+
+    let make_window = |id: i64| Window {
+      app: OpenHarmonyApp::new(),
+      window_id: Some(id),
+      kind: OHOSWindowKind::SubWindow,
+      window_client: std::sync::Mutex::new(None),
+      bridge_refetch_warned: AtomicBool::new(false),
+      runtime: BridgeExecutor::new(),
+      mirror: Arc::new(WindowStateMirror::new(true)),
+      decorations: AtomicBool::new(true),
+      title: std::sync::Mutex::new(None),
+      transparent: false,
+      always_on_top: AtomicBool::new(false),
+      decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
+      min_inner_width: AtomicU32::new(0),
+      min_inner_height: AtomicU32::new(0),
+      max_inner_width: AtomicU32::new(0),
+      max_inner_height: AtomicU32::new(0),
+    };
+
+    let window = make_window(FOCUS_ID);
+    let attrs = window::WindowAttributes {
+      focused: false,
+      ..Default::default()
+    };
+    window.seed_creation_attrs(&attrs);
+
+    // Gate F9 (test hygiene): bind before assert, guard released on the
+    // semicolon -- a panic here must not poison PENDING_WINDOW_OPS.
+    let queued_ops = PENDING_WINDOW_OPS
+      .lock()
+      .expect("PENDING_WINDOW_OPS poisoned")
+      .get(&FOCUS_ID)
+      .map(|ops| ops.len());
+    assert_eq!(
+      queued_ops, None,
+      "focused(false) created while the handshake is pending must queue NO focus op (creation-time focus is ignored; runtime set_focusable is the only focusability control)"
+    );
+
+    openharmony_ability::unregister_pending_ui_ability(FOCUS_ID);
+    drop_pending_window_ops(FOCUS_ID);
+  }
+
+  /// UT locking the runtime-focus API: the creation-leg revert must not
+  /// weaken the explicit `set_focusable` path. On a pending window with an
+  /// unresolvable bridge client, `set_focusable(false)` still enqueues exactly
+  /// one deferred op (replayed once the handshake completes).
+  #[test]
+  fn ut_runtime_set_focusable_still_queues_on_pending_window() {
+    const RUNTIME_ID: i64 = i64::MAX - 39;
+    openharmony_ability::unregister_pending_ui_ability(RUNTIME_ID);
+    drop_pending_window_ops(RUNTIME_ID);
+    openharmony_ability::register_pending_ui_ability(RUNTIME_ID);
+    assert!(!openharmony_ability::is_window_ready(RUNTIME_ID));
+
+    let make_window = |id: i64| Window {
+      app: OpenHarmonyApp::new(),
+      window_id: Some(id),
+      kind: OHOSWindowKind::SubWindow,
+      window_client: std::sync::Mutex::new(None),
+      bridge_refetch_warned: AtomicBool::new(false),
+      runtime: BridgeExecutor::new(),
+      mirror: Arc::new(WindowStateMirror::new(true)),
+      decorations: AtomicBool::new(true),
+      title: std::sync::Mutex::new(None),
+      transparent: false,
+      always_on_top: AtomicBool::new(false),
+      decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
+      min_inner_width: AtomicU32::new(0),
+      min_inner_height: AtomicU32::new(0),
+      max_inner_width: AtomicU32::new(0),
+      max_inner_height: AtomicU32::new(0),
+    };
+
+    let window = make_window(RUNTIME_ID);
+    window.set_focusable(false);
+
+    // Gate F9 (test hygiene): bind before assert, guard released on the
+    // semicolon -- a panic here must not poison PENDING_WINDOW_OPS.
+    let queued_ops = PENDING_WINDOW_OPS
+      .lock()
+      .expect("PENDING_WINDOW_OPS poisoned")
+      .get(&RUNTIME_ID)
+      .map(|ops| ops.len());
+    assert_eq!(
+      queued_ops,
+      Some(1),
+      "runtime set_focusable(false) must still queue exactly one deferred op while the bridge client is unavailable (the revert only removes the creation-time leg)"
+    );
+
+    openharmony_ability::unregister_pending_ui_ability(RUNTIME_ID);
+    drop_pending_window_ops(RUNTIME_ID);
   }
 
   // --- PR review fix T1: the deferred-client seed leg. The eager
