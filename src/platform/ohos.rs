@@ -79,10 +79,9 @@ pub trait WindowExtOpenHarmony {
   /// main window an Ok resolve is unreachable, so there is no re-emitted
   /// `Destroyed` on that path). Failure has three legs: a window whose
   /// `window_id()` is `None` — a DEFENSIVE leg: every `Window::new` branch
-  /// assigns an id before the `Window` exists (bootstrap 0, `next_window_id`,
-  /// or the `create_os_window` pre-allocation; synchronous failures return
-  /// `Err` and never construct a `Window`, and an async spawn failure rolls
-  /// back with the id already assigned), so this arm cannot fire today —
+  /// assigns an id before the `Window` exists (bootstrap 0 or the
+  /// `create_os_window` pre-allocation; synchronous failures return `Err`
+  /// and never construct a `Window`), so this arm cannot fire today —
   /// fails before anything can be keyed; nothing is dispatched and that leg
   /// is log-only, with no enqueue and no safe sentinel (0 is the main
   /// window's REAL id); the embedding runtime observes the None id directly
@@ -227,9 +226,7 @@ impl<T> EventLoopBuilderExtOpenHarmony for EventLoopBuilder<T> {
 /// ```
 pub mod ability {
   #[doc(no_inline)]
-  pub use openharmony_ability::{
-    drain_pending_window_closes, drain_pending_window_status, OpenHarmonyApp,
-  };
+  pub use openharmony_ability::OpenHarmonyApp;
 
   #[doc(no_inline)]
   pub use openharmony_ability_derive::*;
