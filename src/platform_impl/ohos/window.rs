@@ -1584,44 +1584,47 @@ impl Window {
   /// `set_inner_size_constraints`, `set_min_inner_size` /
   /// `set_max_inner_size`) updates the cache first and funnels through here.
   ///
-  /// Inner→outer chrome compensation (review R12, closing the issue #97
-  /// semantics gap): OHOS `setWindowLimits` constrains the OUTER windowRect,
-  /// so the ArkTS "set-limits" action (plugins/window WindowPlugin.ets)
-  /// compensates with the precise system chrome from one
-  /// `getWindowProperties()` snapshot — the same algorithm as `resize-inner`
-  /// (`chrome = windowRect − drawableRect` per axis). Non-zero slots only (0
-  /// = no limit stays 0); sub-windows are decorEnabled:false so their
-  /// chrome is 0 by construction; when a UIAbility-kind window's snapshot
-  /// (the id-0 main window's) is unreadable (e.g. the builder-time dispatch
-  /// racing content load) the ArkTS side
+  /// Inner→outer chrome compensation (review R12 / issue #97 semantics): the
+  /// cached values are INNER (client-area) limits, but OHOS `setWindowLimits`
+  /// constrains the OUTER windowRect. Since openharmony-ability #148 split the
+  /// bridge actions, the compensation lives in the ArkTS "set-client-limits"
+  /// action (plugins/window WindowPlugin.ets) — it adds the precise system
+  /// chrome / visible FloatPage CSD title bar from one `getWindowProperties()`
+  /// snapshot (the same algorithm as `resize-inner`: chrome = windowRect −
+  /// drawableRect per axis). The raw "set-limits" action is outer-frame only.
+  /// Non-zero slots only (0 = no limit stays 0); sub-windows are
+  /// decorEnabled:false so their chrome is 0 by construction; when a
+  /// UIAbility-kind window's snapshot (the id-0 main window's) is unreadable
+  /// (e.g. the builder-time dispatch racing content load) the ArkTS side
   /// degrades to uncompensated inner-sized limits with a WARN instead of
   /// failing — limits are boundaries, not targets. A decor change after
   /// dispatch is the caller's business; re-dispatching on decor changes
   /// remains an open follow-up.
-  /// A spawned UIAbility instance (windowId > 0) instead takes set-limits'
-  /// silent chrome-0 arm on the drawable-degenerate path -- the same
-  /// uncompensated degrade, and that arm raises no WARN (the WARN-degrade
-  /// arm is main-window-only; the two rect-validation throws above it are
-  /// caught by the handler's catch block, whose WARN fires for any window).
+  /// A spawned UIAbility instance (windowId > 0) instead takes
+  /// set-client-limits' silent chrome-0 arm on the drawable-degenerate path --
+  /// the same uncompensated degrade, and that arm raises no WARN (the
+  /// WARN-degrade arm is main-window-only; the two rect-validation throws
+  /// above it are caught by the handler's catch block, whose WARN fires for
+  /// any window).
   fn apply_window_limits(&self, window_id: i64) {
     let min_w = self.min_inner_width.load(Ordering::Acquire) as i64;
     let min_h = self.min_inner_height.load(Ordering::Acquire) as i64;
     let max_w = self.max_inner_width.load(Ordering::Acquire) as i64;
     let max_h = self.max_inner_height.load(Ordering::Acquire) as i64;
-    let Some(client) = self.bridge_client("set_window_limits") else {
+    let Some(client) = self.bridge_client("set_client_limits") else {
       // PR review fix T1: the builder-time constraints dispatch (a seed leg
       // like the ones in seed_creation_attrs) was dropped when the bridge
       // client was not yet resolvable -- the cache slots kept the values but
       // the system limits were never pushed. Defer with a replay-time
       // resolution (values captured as of call time, the same queue
       // semantics as spawn_or_queue).
-      self.spawn_or_queue_deferred("set_window_limits", move |client| async move {
+      self.spawn_or_queue_deferred("set_client_limits", move |client| async move {
         if let Err(e) = client
-          .set_window_limits(window_id, min_w, min_h, max_w, max_h)
+          .set_client_limits(window_id, min_w, min_h, max_w, max_h)
           .await
         {
           log::warn!(
-            "[tao-ohos] set_window_limits failed for window {}: {:?}",
+            "[tao-ohos] set_client_limits failed for window {}: {:?}",
             window_id,
             e
           );
@@ -1631,11 +1634,11 @@ impl Window {
     };
     self.spawn_or_queue(async move {
       if let Err(e) = client
-        .set_window_limits(window_id, min_w, min_h, max_w, max_h)
+        .set_client_limits(window_id, min_w, min_h, max_w, max_h)
         .await
       {
         log::warn!(
-          "[tao-ohos] set_window_limits failed for window {}: {:?}",
+          "[tao-ohos] set_client_limits failed for window {}: {:?}",
           window_id,
           e
         );
