@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use openharmony_ability::arkui::arkui_input_binding::UIInputToolType;
 use openharmony_ability::xcomponent::{
-  Action, MouseAction, MouseButton as OhosMouseButton, MouseEventData, TouchEvent,
+  Action, MouseAction, MouseButton as OhosMouseButton, TouchEvent,
 };
 use openharmony_ability::{
   ime::KeyboardStatus, ArkUiInputEvent, CursorUntracked, Event as MainEvent, ImeEvent, InputEvent,
-  OpenHarmonyApp, OpenHarmonyWaker, XComponentInputEvent,
+  MouseInputData, OpenHarmonyApp, OpenHarmonyWaker, XComponentInputEvent,
 };
 use openharmony_ability_plugin_app_control::AppControlExt;
 
@@ -719,7 +719,7 @@ impl<T: 'static> EventLoop<T> {
   fn handle_mouse_event(
     event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
     window_id: window::WindowId,
-    mouse_event: &MouseEventData,
+    mouse_event: &MouseInputData,
   ) {
     // Use device_id 0 for mouse, consistent across events.
     let device_id = event::DeviceId(DeviceId(0));
@@ -1063,7 +1063,7 @@ impl<T: 'static> EventLoop<T> {
       }
 
       // Issue 7: replay window ops queued against independent/sub windows
-      drain_ready_pending_window_ops();
+      drain_ready_pending_window_ops(&app);
 
       match event {
         MainEvent::SurfaceCreate { .. } => {
@@ -1569,16 +1569,15 @@ impl<T: 'static> EventLoop<T> {
         call_event_handler!(event_loop_cell, event::Event::LoopDestroyed);
         // Migrate from OpenHarmonyApp::exit(0) (removed) to
         // AppControlExt::terminate(env, 0) (MainThreadSync bridge call).
-        // run_loop callbacks execute on the N-API main thread, so
-        // get_main_thread_env() returns Some(env).
+        // run_loop callbacks execute on the N-API main thread; the embedding
+        // runtime captures the main-thread Env from its NAPI init entry and
+        // publishes it via set_ohos_main_thread_env.
         // The 0 is hardcoded: the OHOS exit path collapses
         // `ControlFlow::Exit` (= `ExitWithCode(0)`) into a boolean
         // pending-exit flag, so any exit code requested by the app is
         // dropped here and the process always exits with 0.
-        let env_cell = openharmony_ability::get_main_thread_env();
-        let env_ref = env_cell.borrow();
-        if let Some(env) = env_ref.as_ref() {
-          if let Err(e) = app.terminate(env, 0) {
+        if let Some(env) = super::ohos_main_thread_env() {
+          if let Err(e) = app.terminate(&env, 0) {
             log::warn!("[tao-ohos] terminate failed: {:?}", e);
           }
         } else {
@@ -1776,15 +1775,22 @@ mod input_tests {
     x
   }
 
-  fn mouse(action: MouseAction, button: OhosMouseButton) -> MouseEventData {
-    MouseEventData {
+  fn mouse(action: MouseAction, button: OhosMouseButton) -> MouseInputData {
+    MouseInputData {
       x: 10.5,
       y: 20.25,
+      window_x: None,
+      window_y: None,
       screen_x: 10.5,
       screen_y: 20.25,
       timestamp: 0,
       action,
       button,
+      pointer_id: None,
+      device_id: None,
+      buttons_pressed: None,
+      raw_delta_x: None,
+      raw_delta_y: None,
     }
   }
 

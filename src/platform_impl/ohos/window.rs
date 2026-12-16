@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use openharmony_ability::window::{
-  create_os_window, set_cursor_grab, set_window_privacy_mode, WindowCreateParams,
+  set_cursor_grab, set_window_privacy_mode, WindowCreateParams,
 };
 use openharmony_ability::{Configuration, OpenHarmonyApp, Rect};
 use openharmony_ability_plugin_window::WindowExt;
@@ -465,7 +465,11 @@ static PENDING_WINDOW_OPS: std::sync::LazyLock<
 /// Note on ordering: replayed ops and fast-path ops dispatched after the
 /// handshake race on the bridge executor with no FIFO guarantee — same
 /// pre-existing limitation as the UIAbility queue (wry pending_ops parity).
-pub(crate) fn drain_ready_pending_window_ops() {
+pub(crate) fn drain_ready_pending_window_ops(app: &OpenHarmonyApp) {
+  drain_ready_pending_window_ops_with(|id| app.is_window_ready(id));
+}
+
+fn drain_ready_pending_window_ops_with(is_ready: impl Fn(i64) -> bool) {
   let ready: Vec<(i64, Vec<PendingWindowOp>)> = {
     // Poison-tolerant like the ability-side registries this queue
     // coordinates with (window/mod.rs recovers with into_inner): the
@@ -477,7 +481,7 @@ pub(crate) fn drain_ready_pending_window_ops() {
       .unwrap_or_else(|poisoned| poisoned.into_inner());
     let ids: Vec<i64> = map
       .keys()
-      .filter(|id| openharmony_ability::is_window_ready(**id))
+      .filter(|id| is_ready(**id))
       .copied()
       .collect();
     ids
@@ -528,8 +532,12 @@ pub(crate) fn drop_pending_window_ops(window_id: i64) {
 /// [`drain_ready_pending_window_ops`] replays it. A `Window` cannot be
 /// constructed outside a bridge session, so the UT drives this entry point
 /// directly with sentinel ids (same discipline as the O10-6 queue test).
-pub(crate) fn dispatch_or_queue_op(window_id: i64, op: PendingWindowOp) {
-  if openharmony_ability::is_window_ready(window_id) {
+pub(crate) fn dispatch_or_queue_op(
+  window_id: i64,
+  is_ready: impl Fn(i64) -> bool,
+  op: PendingWindowOp,
+) {
+  if is_ready(window_id) {
     op();
     return;
   }
@@ -552,7 +560,7 @@ pub(crate) fn dispatch_or_queue_op(window_id: i64, op: PendingWindowOp) {
   let first_queued = entry.is_empty();
   entry.push(op);
   let queued_len = entry.len();
-  let replay = if openharmony_ability::is_window_ready(window_id) {
+  let replay = if is_ready(window_id) {
     map.remove(&window_id).unwrap_or_default()
   } else {
     Vec::new()
@@ -599,6 +607,7 @@ pub(crate) fn dispatch_or_queue_op(window_id: i64, op: PendingWindowOp) {
 fn enqueue_deferred_window_op<C, F, Fut>(
   resolve: impl Fn() -> Option<C> + Send + 'static,
   runtime: &BridgeExecutor,
+  is_ready: impl Fn(i64) -> bool,
   window_id: i64,
   op: &str,
   make_future: F,
@@ -610,6 +619,7 @@ fn enqueue_deferred_window_op<C, F, Fut>(
   let op = op.to_string();
   dispatch_or_queue_op(
     window_id,
+    is_ready,
     Box::new(move || match resolve() {
       Some(client) => runtime.spawn(make_future(client)),
       None => log::warn!(
@@ -1066,9 +1076,9 @@ impl Window {
           ),
           ..Default::default()
         };
-        match create_os_window(params) {
+        match el.app.create_os_window(params) {
           Ok(id) => {
-            openharmony_ability::set_float_window_waker(id, el.app.create_waker());
+            el.app.set_window_waker(id, el.app.create_waker());
             Some(id)
           }
           Err(e) => {
@@ -1124,7 +1134,7 @@ impl Window {
         // (independent: false routes through the Float sub-window path).
         ..Default::default()
       };
-      match create_os_window(params) {
+      match el.app.create_os_window(params) {
         Ok(id) => {
           // Sub-window creation race (issue-7 addendum): create_os_window opened a pending
           // registry entry for this id (capability handshake permitting) before
@@ -1132,9 +1142,9 @@ impl Window {
           // notify (notify_float_window_registered) wakes the loop and replays
           // any ops queued against the pre-registration window. If the ArkTS
           // chain already settled (synchronous pre-throw reject), the entry is
-          // gone and set_float_window_waker wakes anyway — the drain pass then
+          // gone and set_window_waker wakes anyway — the drain pass then
           // finds this id ready and replays (review V2).
-          openharmony_ability::set_float_window_waker(id, el.app.create_waker());
+          el.app.set_window_waker(id, el.app.create_waker());
           Some(id)
         }
         Err(e) => {
@@ -1361,7 +1371,7 @@ impl Window {
     let Some(window_id) = self.window_id else {
       return;
     };
-    dispatch_or_queue_op(window_id, op);
+    dispatch_or_queue_op(window_id, |id| self.app.is_window_ready(id), op);
   }
 
   /// Future convenience over [`Self::dispatch_or_queue`]: the future is
@@ -1394,6 +1404,7 @@ impl Window {
     enqueue_deferred_window_op(
       move || app.window().ok(),
       &self.runtime,
+      |id| self.app.is_window_ready(id),
       window_id,
       op,
       make_future,
@@ -3006,12 +3017,12 @@ impl Drop for Window {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(&window_id);
       // Issue 7: discard ops still queued against this window (its creation
-      // handshake never completed before the handle went away) and drop the
+      // handshake never completed before the handle went away) and remove the
       // pending-registry entry so a late settle notify no-ops instead of
-      // waking a dead id. Both are idempotent no-ops for unknown ids (the
-      // primary window's id 0 was never registered as pending).
+      // waking a dead id. Both are idempotent no-ops for unknown ids (the primary window's
+      // id 0 was never registered as pending).
       drop_pending_window_ops(window_id);
-      openharmony_ability::unregister_pending_float(window_id);
+      self.app.unregister_window_pending(window_id);
       // Best-effort native close-handler removal (see
       // WINDOW_CLOSE_SUBSCRIPTIONS). An off-thread drop leaves the entry
       // behind, which is unreachable: window ids are monotonic and never
@@ -3033,6 +3044,44 @@ pub fn keycode_from_scancode(_scancode: u32) -> KeyCode {
 
 #[cfg(test)]
 mod tests {
+
+  /// Test-local stand-in for the ability's removed process-global pending
+  /// window registry. The real pending set is now owned by each
+  /// OpenHarmonyApp (created only inside a bridge session), so the UTs fake
+  /// the readiness predicate with the same semantics: registered ids are
+  /// not-ready, unknown ids read as ready.
+  static TEST_PENDING_WINDOWS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<i64>>,
+  > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+  fn test_register_pending_float(id: i64) {
+    TEST_PENDING_WINDOWS
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .insert(id);
+  }
+
+  fn test_unregister_pending_float(id: i64) {
+    TEST_PENDING_WINDOWS
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .remove(&id);
+  }
+
+  fn test_is_window_ready(id: i64) -> bool {
+    !TEST_PENDING_WINDOWS
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .contains(&id)
+  }
+
+  fn test_drain_ready_pending_window_ops() {
+    drain_ready_pending_window_ops_with(test_is_window_ready);
+  }
+
+  fn test_dispatch_or_queue_op(window_id: i64, op: PendingWindowOp) {
+    dispatch_or_queue_op(window_id, test_is_window_ready, op);
+  }
   use super::*;
 
   // Size regression coverage (set → readback exact equality, float decor=0
@@ -3102,14 +3151,14 @@ mod tests {
     };
     // Idempotent reset so a previously failed run cannot leak registry
     // entries that would pin these ids as "not ready".
-    openharmony_ability::unregister_pending_float(HELD_ID);
-    openharmony_ability::unregister_pending_float(DROPPED_ID);
+    test_unregister_pending_float(HELD_ID);
+    test_unregister_pending_float(DROPPED_ID);
     drop_pending_window_ops(HELD_ID);
     drop_pending_window_ops(DROPPED_ID);
 
     // 1. Hold: a queued op stays unexecuted while the handshake is pending.
-    openharmony_ability::register_pending_float(HELD_ID);
-    assert!(!openharmony_ability::is_window_ready(HELD_ID));
+    test_register_pending_float(HELD_ID);
+    assert!(!test_is_window_ready(HELD_ID));
     // Two ops with an order log so the FIFO claim is asserted, not just
     // "some op ran".
     let order: Arc<std::sync::Mutex<Vec<u32>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3119,7 +3168,7 @@ mod tests {
         order.lock().expect("order log poisoned").push(step);
       }));
     }
-    drain_ready_pending_window_ops();
+    test_drain_ready_pending_window_ops();
     assert!(
       order.lock().expect("order log poisoned").is_empty(),
       "op ran while the creation handshake was pending"
@@ -3133,9 +3182,9 @@ mod tests {
     // 2. Replay: the handshake completing (registerUIAbilityStage) makes the
     //    id ready and the next drain replays in FIFO order and empties its
     //    queue.
-    openharmony_ability::unregister_pending_float(HELD_ID);
-    assert!(openharmony_ability::is_window_ready(HELD_ID));
-    drain_ready_pending_window_ops();
+    test_unregister_pending_float(HELD_ID);
+    assert!(test_is_window_ready(HELD_ID));
+    test_drain_ready_pending_window_ops();
     assert_eq!(
       *order.lock().expect("order log poisoned"),
       vec![1, 2],
@@ -3143,11 +3192,11 @@ mod tests {
     );
     let drained_removed = !queue().contains_key(&HELD_ID);
     assert!(drained_removed, "drained entry not removed");
-    openharmony_ability::unregister_pending_float(HELD_ID);
+    test_unregister_pending_float(HELD_ID);
 
     // 3. Drop: ops still queued for a handle that went away are discarded
     //    without running (Window::drop leg).
-    openharmony_ability::register_pending_float(DROPPED_ID);
+    test_register_pending_float(DROPPED_ID);
     let dropped_ran = Arc::new(AtomicBool::new(false));
     let flag = dropped_ran.clone();
     queue()
@@ -3158,7 +3207,7 @@ mod tests {
     assert!(!dropped_ran.load(Ordering::SeqCst), "dropped op ran");
     let dropped_removed = !queue().contains_key(&DROPPED_ID);
     assert!(dropped_removed, "dropped entry not removed");
-    openharmony_ability::unregister_pending_float(DROPPED_ID);
+    test_unregister_pending_float(DROPPED_ID);
   }
 
   // --- #168 (design D1): creation-attr seeding rides the existing
@@ -3177,7 +3226,7 @@ mod tests {
     const HELD_ID: i64 = i64::MAX - 11;
     // Idempotent reset so a previously failed run cannot leak registry
     // entries that would pin these ids as "not ready".
-    openharmony_ability::unregister_pending_float(HELD_ID);
+    test_unregister_pending_float(HELD_ID);
     drop_pending_window_ops(HELD_ID);
 
     let mut attrs = window::WindowAttributes::default();
@@ -3194,11 +3243,11 @@ mod tests {
     );
     assert!(!plan.maximized, "default maximized must not replay");
 
-    openharmony_ability::register_pending_float(HELD_ID);
-    assert!(!openharmony_ability::is_window_ready(HELD_ID));
+    test_register_pending_float(HELD_ID);
+    assert!(!test_is_window_ready(HELD_ID));
     let ran = Arc::new(AtomicBool::new(false));
     let flag = ran.clone();
-    dispatch_or_queue_op(
+    test_dispatch_or_queue_op(
       HELD_ID,
       Box::new(move || flag.store(true, Ordering::SeqCst)),
     );
@@ -3212,15 +3261,15 @@ mod tests {
       Some(1),
       "not-ready seed must hold exactly one queued op"
     );
-    drain_ready_pending_window_ops();
+    test_drain_ready_pending_window_ops();
     assert!(
       !ran.load(Ordering::SeqCst),
       "seed ran while the creation handshake was pending"
     );
 
     // Handshake completes: the next drain replays the held seed.
-    openharmony_ability::unregister_pending_float(HELD_ID);
-    drain_ready_pending_window_ops();
+    test_unregister_pending_float(HELD_ID);
+    test_drain_ready_pending_window_ops();
     assert!(ran.load(Ordering::SeqCst), "held seed not replayed");
     // Gate F9 (test hygiene): bind before assert, guard released on the
     // semicolon -- a panic here must not poison PENDING_WINDOW_OPS.
@@ -3229,7 +3278,7 @@ mod tests {
       .expect("PENDING_WINDOW_OPS poisoned")
       .contains_key(&HELD_ID);
     assert!(!still_queued, "drained seed entry not removed");
-    openharmony_ability::unregister_pending_float(HELD_ID);
+    test_unregister_pending_float(HELD_ID);
     drop_pending_window_ops(HELD_ID);
   }
 
@@ -3420,15 +3469,15 @@ mod tests {
   #[test]
   fn ut_creation_seed_dispatches_inline_when_ready() {
     const READY_ID: i64 = i64::MAX - 12;
-    openharmony_ability::unregister_pending_float(READY_ID);
+    test_unregister_pending_float(READY_ID);
     drop_pending_window_ops(READY_ID);
     assert!(
-      openharmony_ability::is_window_ready(READY_ID),
+      test_is_window_ready(READY_ID),
       "unknown ids must read as ready"
     );
     let ran = Arc::new(AtomicBool::new(false));
     let flag = ran.clone();
-    dispatch_or_queue_op(
+    test_dispatch_or_queue_op(
       READY_ID,
       Box::new(move || flag.store(true, Ordering::SeqCst)),
     );
@@ -3467,10 +3516,10 @@ mod tests {
     const HIDING_ID: i64 = i64::MAX - 31;
     // Idempotent reset so a previously failed run cannot leak registry state
     // that would pin this id as "not ready" or hold stale ops.
-    openharmony_ability::unregister_pending_float(HIDING_ID);
+    test_unregister_pending_float(HIDING_ID);
     drop_pending_window_ops(HIDING_ID);
-    openharmony_ability::register_pending_float(HIDING_ID);
-    assert!(!openharmony_ability::is_window_ready(HIDING_ID));
+    test_register_pending_float(HIDING_ID);
+    assert!(!test_is_window_ready(HIDING_ID));
 
     let mirror = Arc::new(WindowStateMirror::new(true));
     let window = Window {
@@ -3515,7 +3564,7 @@ mod tests {
       Some(1),
       "sub-window set_visible(false) must queue the minimize (hide) dispatch — observable even with window_client: None (T28-1)"
     );
-    openharmony_ability::unregister_pending_float(HIDING_ID);
+    test_unregister_pending_float(HIDING_ID);
     drop_pending_window_ops(HIDING_ID);
   }
 
@@ -3530,10 +3579,10 @@ mod tests {
   #[test]
   fn ut_set_visible_false_main_window_no_dispatch_and_no_mirror_write() {
     const HIDING_ID: i64 = i64::MAX - 32;
-    openharmony_ability::unregister_pending_float(HIDING_ID);
+    test_unregister_pending_float(HIDING_ID);
     drop_pending_window_ops(HIDING_ID);
-    openharmony_ability::register_pending_float(HIDING_ID);
-    assert!(!openharmony_ability::is_window_ready(HIDING_ID));
+    test_register_pending_float(HIDING_ID);
+    assert!(!test_is_window_ready(HIDING_ID));
 
     let mirror = Arc::new(WindowStateMirror::new(true));
     let window = Window {
@@ -3574,7 +3623,7 @@ mod tests {
       !queued_ops,
       "UIAbility-window set_visible(false) must not queue any window op"
     );
-    openharmony_ability::unregister_pending_float(HIDING_ID);
+    test_unregister_pending_float(HIDING_ID);
     drop_pending_window_ops(HIDING_ID);
   }
 
@@ -3586,10 +3635,10 @@ mod tests {
   #[test]
   fn ut_set_visible_true_sub_window_queues_show_and_restores_visible_mirror() {
     const SHOWING_ID: i64 = i64::MAX - 33;
-    openharmony_ability::unregister_pending_float(SHOWING_ID);
+    test_unregister_pending_float(SHOWING_ID);
     drop_pending_window_ops(SHOWING_ID);
-    openharmony_ability::register_pending_float(SHOWING_ID);
-    assert!(!openharmony_ability::is_window_ready(SHOWING_ID));
+    test_register_pending_float(SHOWING_ID);
+    assert!(!test_is_window_ready(SHOWING_ID));
 
     let mirror = Arc::new(WindowStateMirror::new(true));
     mirror.visible.store(false, Ordering::Release);
@@ -3633,7 +3682,7 @@ mod tests {
       Some(1),
       "sub-window set_visible(true) must queue the show dispatch even with window_client: None (T1 deferred leg)"
     );
-    openharmony_ability::unregister_pending_float(SHOWING_ID);
+    test_unregister_pending_float(SHOWING_ID);
     drop_pending_window_ops(SHOWING_ID);
   }
 
@@ -3654,13 +3703,13 @@ mod tests {
   fn ut_set_resizable_ui_ability_window_no_decoration_dispatch_drag_leg_once() {
     const MAIN_ID: i64 = i64::MAX - 34;
     const SUB_ID: i64 = i64::MAX - 35;
-    openharmony_ability::unregister_pending_float(MAIN_ID);
-    openharmony_ability::unregister_pending_float(SUB_ID);
+    test_unregister_pending_float(MAIN_ID);
+    test_unregister_pending_float(SUB_ID);
     drop_pending_window_ops(MAIN_ID);
     drop_pending_window_ops(SUB_ID);
-    openharmony_ability::register_pending_float(MAIN_ID);
-    openharmony_ability::register_pending_float(SUB_ID);
-    assert!(!openharmony_ability::is_window_ready(MAIN_ID));
+    test_register_pending_float(MAIN_ID);
+    test_register_pending_float(SUB_ID);
+    assert!(!test_is_window_ready(MAIN_ID));
 
     let make_window = |id: i64, kind: OHOSWindowKind| Window {
       app: OpenHarmonyApp::new(),
@@ -3717,8 +3766,8 @@ mod tests {
       "a sub-window keeps the dual dispatch (decoration bit + drag leg), both via the deferred legs"
     );
 
-    openharmony_ability::unregister_pending_float(MAIN_ID);
-    openharmony_ability::unregister_pending_float(SUB_ID);
+    test_unregister_pending_float(MAIN_ID);
+    test_unregister_pending_float(SUB_ID);
     drop_pending_window_ops(MAIN_ID);
     drop_pending_window_ops(SUB_ID);
   }
@@ -3740,13 +3789,13 @@ mod tests {
     const DEFAULT_ID: i64 = i64::MAX - 37;
     // Idempotent reset so a previously failed run cannot leak registry state
     // that would pin these ids as "not ready" or hold stale ops.
-    openharmony_ability::unregister_pending_float(SEED_ID);
-    openharmony_ability::unregister_pending_float(DEFAULT_ID);
+    test_unregister_pending_float(SEED_ID);
+    test_unregister_pending_float(DEFAULT_ID);
     drop_pending_window_ops(SEED_ID);
     drop_pending_window_ops(DEFAULT_ID);
-    openharmony_ability::register_pending_float(SEED_ID);
-    openharmony_ability::register_pending_float(DEFAULT_ID);
-    assert!(!openharmony_ability::is_window_ready(SEED_ID));
+    test_register_pending_float(SEED_ID);
+    test_register_pending_float(DEFAULT_ID);
+    assert!(!test_is_window_ready(SEED_ID));
 
     let make_window = |id: i64| Window {
       app: OpenHarmonyApp::new(),
@@ -3799,8 +3848,8 @@ mod tests {
       "default attrs must plan zero seeds (the two ops above are the two legs, not stray traffic)"
     );
 
-    openharmony_ability::unregister_pending_float(SEED_ID);
-    openharmony_ability::unregister_pending_float(DEFAULT_ID);
+    test_unregister_pending_float(SEED_ID);
+    test_unregister_pending_float(DEFAULT_ID);
     drop_pending_window_ops(SEED_ID);
     drop_pending_window_ops(DEFAULT_ID);
   }
@@ -3818,10 +3867,10 @@ mod tests {
     const FOCUS_ID: i64 = i64::MAX - 38;
     // Idempotent reset so a previously failed run cannot leak registry state
     // that would pin this id as "not ready" or hold stale ops.
-    openharmony_ability::unregister_pending_float(FOCUS_ID);
+    test_unregister_pending_float(FOCUS_ID);
     drop_pending_window_ops(FOCUS_ID);
-    openharmony_ability::register_pending_float(FOCUS_ID);
-    assert!(!openharmony_ability::is_window_ready(FOCUS_ID));
+    test_register_pending_float(FOCUS_ID);
+    assert!(!test_is_window_ready(FOCUS_ID));
 
     let make_window = |id: i64| Window {
       app: OpenHarmonyApp::new(),
@@ -3861,7 +3910,7 @@ mod tests {
       "focused(false) created while the handshake is pending must queue NO focus op (creation-time focus is ignored; runtime set_focusable is the only focusability control)"
     );
 
-    openharmony_ability::unregister_pending_float(FOCUS_ID);
+    test_unregister_pending_float(FOCUS_ID);
     drop_pending_window_ops(FOCUS_ID);
   }
 
@@ -3872,10 +3921,10 @@ mod tests {
   #[test]
   fn ut_runtime_set_focusable_still_queues_on_pending_window() {
     const RUNTIME_ID: i64 = i64::MAX - 39;
-    openharmony_ability::unregister_pending_float(RUNTIME_ID);
+    test_unregister_pending_float(RUNTIME_ID);
     drop_pending_window_ops(RUNTIME_ID);
-    openharmony_ability::register_pending_float(RUNTIME_ID);
-    assert!(!openharmony_ability::is_window_ready(RUNTIME_ID));
+    test_register_pending_float(RUNTIME_ID);
+    assert!(!test_is_window_ready(RUNTIME_ID));
 
     let make_window = |id: i64| Window {
       app: OpenHarmonyApp::new(),
@@ -3912,7 +3961,7 @@ mod tests {
       "runtime set_focusable(false) must still queue exactly one deferred op while the bridge client is unavailable (the revert only removes the creation-time leg)"
     );
 
-    openharmony_ability::unregister_pending_float(RUNTIME_ID);
+    test_unregister_pending_float(RUNTIME_ID);
     drop_pending_window_ops(RUNTIME_ID);
   }
 
@@ -3946,8 +3995,8 @@ mod tests {
     };
     // Idempotent reset so a previously failed run cannot leak registry
     // entries that would pin these ids as "not ready".
-    openharmony_ability::unregister_pending_float(HELD_ID);
-    openharmony_ability::unregister_pending_float(DEGRADED_ID);
+    test_unregister_pending_float(HELD_ID);
+    test_unregister_pending_float(DEGRADED_ID);
     drop_pending_window_ops(HELD_ID);
     drop_pending_window_ops(DEGRADED_ID);
 
@@ -3956,8 +4005,8 @@ mod tests {
     // Leg 1 -- hold: bridge down + handshake pending -> the op must be held,
     // exactly the spec scenario (with_always_on_top(true) while the client
     // is not yet ready SHALL queue).
-    openharmony_ability::register_pending_float(HELD_ID);
-    assert!(!openharmony_ability::is_window_ready(HELD_ID));
+    test_register_pending_float(HELD_ID);
+    assert!(!test_is_window_ready(HELD_ID));
     let replayed = Arc::new(AtomicBool::new(false));
     let flag = replayed.clone();
     let resolve = bridge_up.clone();
@@ -3970,6 +4019,7 @@ mod tests {
         }
       },
       &BridgeExecutor::new(),
+      test_is_window_ready,
       HELD_ID,
       "ut_deferred_seed",
       move |_| async move {
@@ -3994,9 +4044,9 @@ mod tests {
     // Leg 2 -- replay: the bridge resolves + the handshake completes -> the
     // drain runs the op, which resolves the client and dispatches.
     bridge_up.store(true, Ordering::SeqCst);
-    openharmony_ability::unregister_pending_float(HELD_ID);
-    assert!(openharmony_ability::is_window_ready(HELD_ID));
-    drain_ready_pending_window_ops();
+    test_unregister_pending_float(HELD_ID);
+    assert!(test_is_window_ready(HELD_ID));
+    test_drain_ready_pending_window_ops();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while !replayed.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
       std::thread::sleep(std::time::Duration::from_millis(10));
@@ -4007,29 +4057,30 @@ mod tests {
     );
     let replay_removed = queue().contains_key(&HELD_ID);
     assert!(!replay_removed, "the replayed entry must be removed");
-    openharmony_ability::unregister_pending_float(HELD_ID);
+    test_unregister_pending_float(HELD_ID);
 
     // Leg 3 -- degraded: the bridge never resolves. The op still runs at
     // replay (the queue is emptied, no stranded entry) and the client-less
     // body degrades to the structured warn -- no dispatch, no panic.
-    openharmony_ability::register_pending_float(DEGRADED_ID);
+    test_register_pending_float(DEGRADED_ID);
     enqueue_deferred_window_op(
       || None::<DeferredSeedClient>,
       &BridgeExecutor::new(),
+      test_is_window_ready,
       DEGRADED_ID,
       "ut_deferred_seed_degraded",
       |_| async move {
         panic!("the degraded leg must never build a future");
       },
     );
-    openharmony_ability::unregister_pending_float(DEGRADED_ID);
-    drain_ready_pending_window_ops();
+    test_unregister_pending_float(DEGRADED_ID);
+    test_drain_ready_pending_window_ops();
     let degraded_stranded = queue().contains_key(&DEGRADED_ID);
     assert!(
       !degraded_stranded,
       "the degraded leg must not strand its queue entry"
     );
-    openharmony_ability::unregister_pending_float(DEGRADED_ID);
+    test_unregister_pending_float(DEGRADED_ID);
   }
 
   /// UT for #168 (replay half decision record): fullscreen and maximized are

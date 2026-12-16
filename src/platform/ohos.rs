@@ -189,6 +189,11 @@ pub use crate::platform_impl::OHOSWindowKind;
 /// `Event::WindowEvent::Destroyed`, not a drain function.
 pub use crate::platform_impl::drain_destroy_failures;
 
+/// Records the N-API main-thread `Env` for tao's synchronous bridge calls
+/// (the exit chain's `terminate`). Called once by the embedding runtime from
+/// its NAPI initialization entry.
+pub use crate::platform_impl::set_ohos_main_thread_env;
+
 pub trait EventLoopBuilderExtOpenHarmony {
   /// Associates the [`OpenHarmonyApp`] that was passed to `openharmony-ability::ability` with the event loop
   ///
