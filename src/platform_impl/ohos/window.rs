@@ -186,6 +186,31 @@ pub(crate) static WINDOW_MIRRORS: std::sync::LazyLock<
   std::sync::Mutex<std::collections::HashMap<i64, std::sync::Weak<WindowStateMirror>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+std::thread_local! {
+  /// Native close-request subscriptions keyed by OHOS window id (main/UI
+  /// thread only: [`openharmony_ability_plugin_window::on_window_close_requested`]
+  /// keeps its handler table in a `thread_local` and hands back a non-`Send`
+  /// guard, so the registry cannot live in a cross-thread static).
+  ///
+  /// Each handler defers the system's close decision to the Rust event loop:
+  /// it dispatches `Event::WindowCloseRequested` and answers "deferred". The
+  /// runtime's own close workflow (`CloseRequested` veto, `ExitRequested`
+  /// confirm gate) then decides whether the window is destroyed or the app
+  /// exits. Without a registered handler the ability answers "not
+  /// intercepted" and the system destroys the scene session directly,
+  /// bypassing the app (the title-bar ✕ path regressed that way when
+  /// `windowWillClose` interception was introduced on API 15).
+  ///
+  /// Populated by `Window::new`, best-effort removed on `Drop`. A removal
+  /// that happens off the creating thread leaves its entry behind, which is
+  /// harmless: window ids are monotonically allocated and never reused, so a
+  /// stale handler is unreachable (same reasoning as the `Drop` cleanup of
+  /// `LAST_DISPATCHED_RECTS`).
+  static WINDOW_CLOSE_SUBSCRIPTIONS: std::cell::RefCell<
+    std::collections::HashMap<i64, openharmony_ability_plugin_window::WindowCloseSubscription>,
+  > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// Serializes the tests that populate [`WINDOW_MIRRORS`] with live mirrors
 /// (window.rs's `ut_set_mirror_focused_writes_and_tolerates_miss` and
 /// event_loop.rs's `live_window_ids_filters_dead_mirrors_...`): they run in
@@ -1177,6 +1202,24 @@ impl Window {
         .lock()
         .expect("WINDOW_MIRRORS poisoned")
         .insert(id, Arc::downgrade(&mirror));
+    }
+
+    // Defer system close requests (title-bar ✕, back gesture, dock/shortcut
+    // terminate) to the Rust event loop. The ArkTS `windowWillClose` path asks
+    // the native side first; the handler below dispatches the standard
+    // `WindowCloseRequested` event and answers "defer", so the runtime's close
+    // workflow (CloseRequested veto / ExitRequested confirm gate) owns the
+    // decision. Returning without a handler would let the system destroy the
+    // scene session immediately (see WINDOW_CLOSE_SUBSCRIPTIONS).
+    if let Some(id) = window_id {
+      let app = el.app.clone();
+      let subscription = openharmony_ability_plugin_window::on_window_close_requested(id, move || {
+        app.dispatch_window_close_requested(id);
+        true
+      });
+      WINDOW_CLOSE_SUBSCRIPTIONS.with(|subscriptions| {
+        subscriptions.borrow_mut().insert(id, subscription);
+      });
     }
 
     // Push builder-specified size constraints to the system right away —
@@ -2969,6 +3012,13 @@ impl Drop for Window {
       // primary window's id 0 was never registered as pending).
       drop_pending_window_ops(window_id);
       openharmony_ability::unregister_pending_float(window_id);
+      // Best-effort native close-handler removal (see
+      // WINDOW_CLOSE_SUBSCRIPTIONS). An off-thread drop leaves the entry
+      // behind, which is unreachable: window ids are monotonic and never
+      // reused.
+      WINDOW_CLOSE_SUBSCRIPTIONS.with(|subscriptions| {
+        subscriptions.borrow_mut().remove(&window_id);
+      });
     }
   }
 }
