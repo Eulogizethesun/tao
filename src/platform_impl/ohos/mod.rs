@@ -16,6 +16,35 @@
 // now dispatches through the precise ArkTS-side `resize-inner` bridge call
 // (getWindowProperties snapshot) and needs no post-hoc correction.
 
+/// N-API main-thread `Env` captured from a NAPI entry point (see
+/// [`set_ohos_main_thread_env`]). `openharmony-ability` #150 removed the
+/// process-global thread-local env helper; the embedding runtime captures the
+/// `Env` it receives in its NAPI init function and hands it to tao here so the
+/// exit chain can issue synchronous bridge calls (`terminate`).
+static OHOS_MAIN_THREAD_ENV: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+  std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Records the N-API main-thread `Env` for later synchronous bridge calls.
+/// Called once by the embedding runtime from its NAPI initialization entry.
+pub fn set_ohos_main_thread_env(env: &openharmony_ability::napi_ohos::Env) {
+  OHOS_MAIN_THREAD_ENV.store(
+    env.raw() as *mut std::ffi::c_void,
+    std::sync::atomic::Ordering::Release,
+  );
+}
+
+/// Returns the recorded N-API main-thread `Env`, if one has been captured.
+pub(crate) fn ohos_main_thread_env() -> Option<openharmony_ability::napi_ohos::Env> {
+  let raw = OHOS_MAIN_THREAD_ENV.load(std::sync::atomic::Ordering::Acquire);
+  if raw.is_null() {
+    None
+  } else {
+    Some(openharmony_ability::napi_ohos::Env::from_raw(
+      raw as *mut _,
+    ))
+  }
+}
+
 mod event_loop;
 mod keycodes;
 mod monitor;
