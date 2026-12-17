@@ -26,11 +26,21 @@ static OHOS_MAIN_THREAD_ENV: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
 
 /// Records the N-API main-thread `Env` for later synchronous bridge calls.
 /// Called once by the embedding runtime from its NAPI initialization entry.
+/// tao clears it through [`clear_ohos_main_thread_env`] after terminating the
+/// app on exit; if it was never set, the exit chain still emits
+/// `Event::LoopDestroyed` but skips `terminate` with a warning.
 pub fn set_ohos_main_thread_env(env: &openharmony_ability::napi_ohos::Env) {
   OHOS_MAIN_THREAD_ENV.store(
     env.raw() as *mut std::ffi::c_void,
     std::sync::atomic::Ordering::Release,
   );
+}
+
+/// Clears the recorded N-API main-thread `Env`. Called by tao after the exit
+/// chain terminates the app so a stale pointer cannot outlive the N-API
+/// environment; idempotent.
+pub fn clear_ohos_main_thread_env() {
+  OHOS_MAIN_THREAD_ENV.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
 }
 
 /// Returns the recorded N-API main-thread `Env`, if one has been captured.
@@ -39,9 +49,7 @@ pub(crate) fn ohos_main_thread_env() -> Option<openharmony_ability::napi_ohos::E
   if raw.is_null() {
     None
   } else {
-    Some(openharmony_ability::napi_ohos::Env::from_raw(
-      raw as *mut _,
-    ))
+    Some(openharmony_ability::napi_ohos::Env::from_raw(raw as *mut _))
   }
 }
 

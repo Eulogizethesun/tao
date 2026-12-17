@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc;
@@ -10,8 +10,8 @@ use openharmony_ability::xcomponent::{
   Action, MouseAction, MouseButton as OhosMouseButton, TouchEvent,
 };
 use openharmony_ability::{
-  ime::KeyboardStatus, ArkUiInputEvent, CursorUntracked, Event as MainEvent, ImeEvent, InputEvent,
-  MouseInputData, OpenHarmonyApp, OpenHarmonyWaker, XComponentInputEvent,
+  ime::KeyboardStatus, ArkUiInputEvent, CursorUntracked, Event as MainEvent, GesturePhase,
+  ImeEvent, InputEvent, MouseInputData, OpenHarmonyApp, OpenHarmonyWaker, XComponentInputEvent,
 };
 use openharmony_ability_plugin_app_control::AppControlExt;
 
@@ -54,22 +54,71 @@ static LAST_EFFECTIVE_THEME: AtomicU8 = AtomicU8::new(EFFECTIVE_THEME_UNSEEDED);
 /// shared change-edge snapshot read by both focus sources (the per-window
 /// `MainEvent::WindowFocusChanged` edges emitted by ArkTS
 /// `WindowManager.registerFocusTracking`, and the per-UIAbility stage
-/// GainedFocus/LostFocus arms). 0 = none. Scope note (review R20): the
+/// GainedFocus/LostFocus arms). [`NO_FOCUSED_WINDOW_ID`] = none. Scope note
+/// (review R20): the
 /// edge rules built on this snapshot -- a gain edge (focused=true, last!=W)
 /// pairs-clears the previous holder before the gain, a loss edge only
 /// applies when W is the recorded holder, and same-state duplicate edges are
 /// swallowed (zero WindowEvents) -- are implemented by the per-window path
-/// only (`EventLoop::handle_pending_window_focus`). The stage arms only
-/// WRITE the snapshot so cross-path duplicate edges dedup against the same
-/// record (`EventLoop::handle_gained_focus` stores gain -> window id; the
-/// stage LostFocus arm stores loss -> 0), and their semantics are
-/// asymmetric with those rules: a duplicate stage GainedFocus re-dispatches
-/// `Focused(true)` (no same-state swallow), a stage gain over a
-/// callback-focused holder does NOT pair-clear the old holder's focused
-/// bit, and the stage LostFocus arm stores 0 unconditionally (no holder
-/// guard). Read and written from the single-threaded run_loop dispatch only
+/// only (`EventLoop::handle_pending_window_focus`), with the stage arms
+/// participating through the same record so cross-path duplicate edges dedup
+/// against it (`EventLoop::handle_gained_focus` stores gain -> window id;
+/// `EventLoop::handle_lost_focus` clears the snapshot ->
+/// [`NO_FOCUSED_WINDOW_ID`] only when the window is the recorded holder (and
+/// blurs it only while its mirror focused bit is still set, so a missing
+/// mirror entry still clears the snapshot), blurs an already-cleared
+/// snapshot's still-focused mirror bit without touching the snapshot, and
+/// leaves another holder's snapshot and HAS_FOCUS alone for a duplicate/stale
+/// stage LostFocus (still blurring that window's own still-focused mirror
+/// bit) -- except when the holder was gained through per-window focus tracking
+/// ([`LAST_FOCUS_FROM_WINDOW_TRACKING`]) and is a SubWindow (or its mirror is
+/// gone): a sub-window holder outlives the stage loss of the main instance, so
+/// a stage LostFocus is then the app-level loss that must blur that holder and
+/// clear HAS_FOCUS as well. An independent UIAbility holder has its own stage
+/// and focus lifetime, so another instance's stage LostFocus does not release
+/// it. A destroyed holder is released by `EventLoop::forget_destroyed_focus`.
+/// Their semantics
+/// remain asymmetric in one place: a duplicate stage GainedFocus
+/// re-dispatches `Focused(true)` (no same-state swallow) and a stage gain
+/// over a callback-focused holder does NOT pair-clear the old holder's
+/// focused bit.
+/// Read and written from the single-threaded run_loop dispatch only
 /// -- Relaxed matches the HAS_FOCUS discipline.
-static LAST_FOCUSED_WINDOW_ID: AtomicI64 = AtomicI64::new(0);
+///
+/// The "none" sentinel is -1 rather than 0: 0 is the primary window's real
+/// id, so 0 cannot double as "nothing focused" without conflating "main
+/// window focused" with "nothing focused" (the stage gain/pair gate and the
+/// same-state duplicate check compare against this snapshot, so a main-window
+/// gain would look like a duplicate and a main-window loss like no holder).
+const NO_FOCUSED_WINDOW_ID: i64 = -1;
+static LAST_FOCUSED_WINDOW_ID: AtomicI64 = AtomicI64::new(NO_FOCUSED_WINDOW_ID);
+
+/// Whether [`LAST_FOCUSED_WINDOW_ID`] was recorded by the per-window focus
+/// tracking path (ArkTS `WindowManager.registerFocusTracking`) rather than by
+/// a stage GainedFocus. A tracked SubWindow holder can remain recorded after
+/// the primary instance's stage goes inactive, so a stage LostFocus for a
+/// different window must then release it and clear HAS_FOCUS instead of leaving
+/// the app-level bit stuck on. A tracked independent UIAbility holder has its
+/// own stage/focus lifetime, so another instance's stage LostFocus leaves it
+/// recorded (only that losing window's mirror bit is blurred if focused).
+/// Reset to `false` whenever the snapshot is reset to [`NO_FOCUSED_WINDOW_ID`]
+/// or written by `handle_gained_focus`. Relaxed, single-threaded run_loop
+/// discipline like the snapshot itself.
+static LAST_FOCUS_FROM_WINDOW_TRACKING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a freshly created window should seed its per-window focused mirror
+/// bit: the app-level [`HAS_FOCUS`] is set and the shared focus snapshot names
+/// this window, or names nothing and this is the primary window (id 0, which is
+/// what stage focus events target today). A sub-window created while another
+/// window holds focus therefore starts unfocused instead of inheriting
+/// HAS_FOCUS.
+pub(crate) fn window_seeds_focused(window_id: i64) -> bool {
+  if !HAS_FOCUS.load(Ordering::Relaxed) {
+    return false;
+  }
+  let last = LAST_FOCUSED_WINDOW_ID.load(Ordering::Relaxed);
+  last == window_id || (last == NO_FOCUSED_WINDOW_ID && window_id == 0)
+}
 
 /// #180 (design D8): the last scale factor forwarded as
 /// `ScaleFactorChanged`, stored as `f64::to_bits` (NaN-safe bitwise
@@ -188,6 +237,14 @@ thread_local! {
     static PRESSED_KEYS: RefCell<HashSet<i32>> = RefCell::new(HashSet::new());
 }
 
+thread_local! {
+    // Last emitted cumulative pinch scale per window id. The platform reports
+    // the scale relative to the gesture start (1.0), not a per-event delta, so
+    // tao keeps the last emitted baseline for each window to derive the zoom
+    // direction without dropping slow pinches or perturbing other windows.
+    static PINCH_LAST_SCALE: RefCell<HashMap<i64, f64>> = RefCell::new(HashMap::new());
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct KeyEventExtra {}
 
@@ -224,19 +281,17 @@ fn current_modifiers() -> ModifiersState {
 /// the pre-first-window phase. Dead mirrors (window dropped without
 /// running `Drop`) are skipped — their events would only be dropped by
 /// the runtime-wry id lookup anyway, and the entries themselves are
-/// reaped lazily in the pending-status drain. Shared by the app-level
-/// broadcast arms (ConfigChanged's ScaleFactorChanged / ThemeChanged).
+/// reaped lazily by the `MainEvent::WindowStatusChanged` arm. Shared by the
+/// app-level broadcast arms (ConfigChanged's ScaleFactorChanged /
+/// ThemeChanged).
 fn live_window_ids() -> Vec<i64> {
   let ids: Vec<i64> = WINDOW_MIRRORS
     .lock()
-    .map(|mirrors| {
-      mirrors
-        .iter()
-        .filter(|(_, weak)| weak.strong_count() > 0)
-        .map(|(id, _)| *id)
-        .collect()
-    })
-    .unwrap_or_default();
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .iter()
+    .filter(|(_, weak)| weak.strong_count() > 0)
+    .map(|(id, _)| *id)
+    .collect();
   if ids.is_empty() {
     vec![0]
   } else {
@@ -470,6 +525,8 @@ impl<T: 'static> EventLoop<T> {
           app: openharmony_app.clone(),
           bridge_executor,
           exit: Cell::new(false),
+          terminated: Cell::new(false),
+          loop_destroyed_sent: Cell::new(false),
           _marker: PhantomData,
         },
         _marker: PhantomData,
@@ -571,6 +628,8 @@ impl<T: 'static> EventLoop<T> {
           axis_event.pointer.tool_type,
           axis_event.delta_x,
           axis_event.delta_y,
+          axis_event.pinch_scale,
+          axis_event.phase,
         );
       }
       InputEvent::XComponent(XComponentInputEvent::Key(key)) => {
@@ -790,13 +849,17 @@ impl<T: 'static> EventLoop<T> {
 
   /// Handle axis (scroll wheel) events from the OHOS ArkUI runtime.
   /// `window_id` is the routed window (from the originating input event,
-  /// Phase 4 design.md D5).
+  /// Phase 4 design.md D5). `pinch_scale` is the touchpad two-finger pinch
+  /// factor (`None` when the axis event carries no pinch axis) and
+  /// `pinch_phase` its gesture lifecycle phase when the system reports one.
   fn handle_axis_event(
     event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
     window_id: window::WindowId,
     tool_type: UIInputToolType,
     delta_x: f64,
     delta_y: f64,
+    pinch_scale: Option<f64>,
+    pinch_phase: Option<GesturePhase>,
   ) {
     // Since #145 the source enum moved: the ANI/ArkUI runtime reports a
     // touchpad as the input *tool* type (UIInputSourceType only carries
@@ -831,19 +894,247 @@ impl<T: 'static> EventLoop<T> {
       );
     }
 
-    // Note: the previous Ctrl+MouseWheel pinch-zoom synthesis is gone with
-    // the #145 input surface — AxisEventData no longer carries `pinch_scale`
-    // (it is pointer + deltas + scroll_step), and the ArkUI gesture stream
-    // exposes Tap/Pan/Swipe only. Tauri's OHOS webviews keep pinch zoom
-    // engine-native inside ArkWeb (zoomAccess), not through tao events.
+    // Pinch zoom synthesis: a touchpad pinch axis carries a cumulative
+    // `pinch_scale` (1.0 = no change relative to the gesture start, >1.0 = zoom
+    // in, <1.0 = zoom out). Emit the per-event direction as a Ctrl+MouseWheel
+    // line delta so web engines interpret the pinch as zoom, matching the
+    // desktop Ctrl+wheel convention. The ArkUI gesture stream
+    // (set_touch_input_delivery) is never enabled by tao, so the pinch axis
+    // in AxisEventData is the only pinch source. Axis events without a pinch
+    // scale (e.g. a plain two-finger scroll in the same window) return below
+    // before any pinch-phase processing, leaving any pinch baseline untouched
+    // rather than treating the scroll as the end of the pinch (the ability
+    // populates a gesture phase on any continuous axis event, so the phase
+    // alone cannot distinguish scroll from pinch).
+    let Some(pinch_scale) = pinch_scale else {
+      return;
+    };
+    if let Some(zoom_delta) = Self::pinch_zoom_delta(window_id.0 .0, pinch_scale, pinch_phase) {
+      call_event_handler!(
+        event_loop_cell,
+        event::Event::WindowEvent {
+          window_id,
+          event: event::WindowEvent::MouseWheel {
+            device_id,
+            delta: event::MouseScrollDelta::LineDelta(0.0, zoom_delta),
+            phase: event::TouchPhase::Moved,
+            modifiers: current_modifiers() | ModifiersState::CONTROL,
+          },
+        }
+      );
+    }
+  }
+
+  /// Derive one zoom-wheel tick from the cumulative pinch scale reported by
+  /// the system. Returns `None` when the event carries no pinch scale (the
+  /// caller returns before reaching here), when the gesture Start/End/Cancel
+  /// is processed without a tick, when the scale is not finite/positive on a
+  /// non-Start event, or when the ratio against the per-window baseline has
+  /// not moved past the 0.001 noise threshold. The baseline is kept per
+  /// window and is advanced only when a tick is emitted (or by a new-gesture
+  /// reset below), so slow pinches accumulate until they cross the threshold
+  /// and other windows' events never reset it.
+  /// - Start: records the reported scale as baseline, or 1.0 when the scale
+  ///   is not finite/positive; emits no tick.
+  /// - End/Cancel: clears the window's baseline; emits no tick.
+  /// - Phase-less events (no Start/End bracket): when a non-1.0 baseline
+  ///   (>0.001 away from 1.0) is held and the event returns to 1.0, it is
+  ///   treated as the start of a new gesture when the platform omitted
+  ///   Start/End (baseline resets to 1.0, no tick). A phase-less event that
+  ///   moves toward 1.0 on the same side of 1.0 as a non-1.0 baseline is also
+  ///   treated as a new-gesture start (baseline resets to the reported scale,
+  ///   no tick): a new gesture's first report is often above/below 1.0 rather
+  ///   than exactly 1.0, and comparing it with the old baseline would emit a
+  ///   tick with the wrong direction. A genuine direction reversal within one
+  ///   phase-less gesture therefore resumes emitting once the scale crosses
+  ///   1.0; reverse ticks on the same side are skipped.
+  /// - Update: a bracketed gesture's Update reports always compare against
+  ///   the previous scale through the ratio below, so a same-side direction
+  ///   reversal inside one gesture emits reverse ticks normally.
+  /// Otherwise a ratio above 1.001 emits +1, below 0.999 emits -1 (advancing
+  /// the baseline to the reported scale), and anything in between emits None
+  /// with the baseline unchanged.
+  fn pinch_zoom_delta(window_id: i64, scale: f64, phase: Option<GesturePhase>) -> Option<f32> {
+    match phase {
+      Some(GesturePhase::Start) => {
+        let baseline = if scale.is_finite() && scale > 0.0 {
+          scale
+        } else {
+          1.0
+        };
+        PINCH_LAST_SCALE.with(|last| {
+          last.borrow_mut().insert(window_id, baseline);
+        });
+        None
+      }
+      Some(GesturePhase::End | GesturePhase::Cancel) => {
+        PINCH_LAST_SCALE.with(|last| {
+          last.borrow_mut().remove(&window_id);
+        });
+        None
+      }
+      _ => {
+        if !(scale.is_finite() && scale > 0.0) {
+          return None;
+        }
+        // Only phase-less reports use the update stream as a new-gesture
+        // probe: a gesture whose Start/End was omitted shows up as a report
+        // snapping back toward 1.0 (or moving toward 1.0 on the same side).
+        // A real Update belongs to a bracketed gesture whose cumulative scale
+        // can legitimately reverse direction, so it always uses the ratio.
+        let can_restart_gesture = phase.is_none();
+        PINCH_LAST_SCALE.with(|last| {
+          let mut baselines = last.borrow_mut();
+          let previous = baselines.get(&window_id).copied().unwrap_or(1.0);
+          if can_restart_gesture
+            && (previous - 1.0).abs() > 0.001
+            && (scale - 1.0).abs() <= 0.001
+          {
+            baselines.insert(window_id, 1.0);
+            return None;
+          }
+          if can_restart_gesture
+            && (previous - 1.0).abs() > 0.001
+            && (scale - 1.0).abs() > 0.001
+            && (previous > 1.0) == (scale > 1.0)
+            && (scale - 1.0).abs() < (previous - 1.0).abs()
+          {
+            baselines.insert(window_id, scale);
+            return None;
+          }
+          let ratio = scale / previous;
+          if ratio > 1.0 + 0.001 {
+            baselines.insert(window_id, scale);
+            Some(1.0)
+          } else if ratio < 1.0 - 0.001 {
+            baselines.insert(window_id, scale);
+            Some(-1.0)
+          } else {
+            None
+          }
+        })
+      }
+    }
+  }
+
+  /// Drop the per-window pinch baseline when a window is destroyed so the
+  /// thread-local table does not retain dead window ids.
+  fn clear_pinch_baseline(window_id: i64) {
+    PINCH_LAST_SCALE.with(|last| {
+      last.borrow_mut().remove(&window_id);
+    });
+  }
+
+  /// Destroy-time cleanup for a window that is gone (system `WindowDestroy`):
+  /// dispatches `CloseRequested`, clears the window's pinch baseline and focus
+  /// snapshot/blur, then dispatches `Destroyed`. Extracted so tests exercise
+  /// the real destroy path instead of calling the cleanup helpers directly.
+  fn handle_window_destroy(
+    event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
+    window_id: i64,
+  ) {
+    call_event_handler!(
+      event_loop_cell,
+      event::Event::WindowEvent {
+        window_id: window::WindowId(WindowId(window_id)),
+        event: event::WindowEvent::CloseRequested,
+      }
+    );
+    Self::clear_pinch_baseline(window_id);
+    Self::forget_destroyed_focus(event_loop_cell, window_id);
+    call_event_handler!(
+      event_loop_cell,
+      event::Event::WindowEvent {
+        window_id: window::WindowId(WindowId(window_id)),
+        event: event::WindowEvent::Destroyed,
+      }
+    );
+  }
+
+  /// Dispatches `LoopDestroyed` at most once, returning `true` when this call
+  /// delivered it. Shared by `MainEvent::Destroy` and the `ControlFlow::Exit`
+  /// path so an Exit retry after a failed terminate never delivers
+  /// `LoopDestroyed` twice, and a Destroy after Exit is swallowed.
+  fn dispatch_loop_destroyed_once(
+    loop_destroyed_sent: &Cell<bool>,
+    event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
+  ) -> bool {
+    if loop_destroyed_sent.replace(true) {
+      return false;
+    }
+    call_event_handler!(event_loop_cell, event::Event::LoopDestroyed);
+    true
+  }
+
+  /// Handle `MainEvent::LostFocus` (a per-UIAbility stage event,
+  /// StageEventType::INACTIVE -- the ability currently emits `window_id` 0 for
+  /// the primary instance). Routes the blur write through the shared focus
+  /// snapshot so a cross-path duplicate does not emit a second `Focused(false)`,
+  /// and keeps the app-level HAS_FOCUS bit consistent:
+  /// - recorded holder (`last == window_id`): blur only while its mirror bit
+  ///   still reports focused, clear the snapshot (cleared even if the mirror
+  ///   entry is missing so a missed mirror write cannot leave the snapshot
+  ///   stuck), and clear HAS_FOCUS;
+  /// - empty snapshot (`last == NO_FOCUSED_WINDOW_ID`): clear HAS_FOCUS (the
+  ///   app-level loss edge, including a duplicate of an already-handled
+  ///   per-window blur), and blur the mirror bit without touching the
+  ///   snapshot when a gain never reached the snapshot;
+  /// - another holder (`last` is some other window): leave the snapshot and
+  ///   HAS_FOCUS alone -- the other window still holds focus and its duplicate
+  ///   gain edge would be swallowed -- but still blur `window_id` when its own
+  ///   mirror bit is focused, so a stale stage LostFocus does not leave that
+  ///   window's mirror/focused events out of sync. Exception: when the holder
+  ///   was gained through per-window focus tracking
+  ///   ([`LAST_FOCUS_FROM_WINDOW_TRACKING`]) and the tracked holder is a
+  ///   SubWindow (or its mirror is gone): a sub-window holder can outlive the
+  ///   primary stage's inactive report, so this stage loss IS the app-level
+  ///   loss: clear HAS_FOCUS, blur the tracked holder (when its mirror bit
+  ///   still reports focused), blur `window_id` when its own mirror bit is
+  ///   focused, and reset the snapshot and its source flag. A tracked
+  ///   independent UIAbility holder has its own stage/focus lifetime and is
+  ///   left recorded (only `window_id` is blurred when stale).
+  fn handle_lost_focus(
+    event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
+    window_id: i64,
+  ) {
+    let last = LAST_FOCUSED_WINDOW_ID.load(Ordering::Relaxed);
+    let focused = super::window::mirror_focused_bit(window_id);
+    if last == window_id {
+      HAS_FOCUS.store(false, Ordering::Relaxed);
+      if focused {
+        Self::apply_blur(event_loop_cell, window_id);
+      }
+      LAST_FOCUSED_WINDOW_ID.store(NO_FOCUSED_WINDOW_ID, Ordering::Relaxed);
+      LAST_FOCUS_FROM_WINDOW_TRACKING.store(false, Ordering::Relaxed);
+    } else if last == NO_FOCUSED_WINDOW_ID {
+      HAS_FOCUS.store(false, Ordering::Relaxed);
+      if focused {
+        Self::apply_blur(event_loop_cell, window_id);
+      }
+      LAST_FOCUS_FROM_WINDOW_TRACKING.store(false, Ordering::Relaxed);
+    } else if LAST_FOCUS_FROM_WINDOW_TRACKING.load(Ordering::Relaxed)
+      && super::window::mirror_window_kind(last) != Some(super::window::OHOSWindowKind::UIAbility)
+    {
+      HAS_FOCUS.store(false, Ordering::Relaxed);
+      if super::window::mirror_focused_bit(last) {
+        Self::apply_blur(event_loop_cell, last);
+      }
+      if focused {
+        Self::apply_blur(event_loop_cell, window_id);
+      }
+      LAST_FOCUSED_WINDOW_ID.store(NO_FOCUSED_WINDOW_ID, Ordering::Relaxed);
+      LAST_FOCUS_FROM_WINDOW_TRACKING.store(false, Ordering::Relaxed);
+    } else if focused {
+      Self::apply_blur(event_loop_cell, window_id);
+    }
   }
 
   /// Handle MainEvent::GainedFocus (a per-UIAbility-instance stage event,
-  /// StageEventType::ACTIVE — `window_id` is the gaining instance, 0 =
-  /// primary; Phase 4 design.md D5): mark focus, clear the tracked modifier
-  /// set, and dispatch Focused(true) routed to that window. Extracted from
-  /// the run_loop arm for direct testing (Review R21 / issue
-  /// Eulogizethesun/tauri#137).
+  /// StageEventType::ACTIVE — the ability currently always emits
+  /// `window_id` 0 for stage events; Phase 4 design.md D5): mark focus, clear
+  /// the tracked modifier set, and dispatch Focused(true) routed to that
+  /// window id. Extracted from the run_loop arm for direct testing (Review R21
+  /// / issue Eulogizethesun/tauri#137).
   fn handle_gained_focus(
     event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
     window_id: i64,
@@ -856,6 +1147,7 @@ impl<T: 'static> EventLoop<T> {
     // drain path and this stage path dedup duplicate edges against the same
     // record (cross-path repeats are swallowed the same way).
     LAST_FOCUSED_WINDOW_ID.store(window_id, Ordering::Relaxed);
+    LAST_FOCUS_FROM_WINDOW_TRACKING.store(false, Ordering::Relaxed);
     // Modifier state is tracked from key events (issue #109); a window
     // that regained focus may have missed modifier releases while
     // unfocused — start clean rather than trust a stale set.
@@ -949,10 +1241,15 @@ impl<T: 'static> EventLoop<T> {
   ///   holder P=last (mirror bit + `Focused(false)`) -- ONLY when P still
   ///   reports `focused=true` (a holder already blurred by a real stage event
   ///   must not be double-blurred) -- then the regular gain path
-  ///   ([`Self::handle_gained_focus`], which also syncs the snapshot).
-  /// - loss edge (`focused=false`, last==W): the blur write face + snapshot
-  ///   -> 0. HAS_FOCUS is deliberately NOT touched (see [`Self::apply_blur`]
-  ///   note): only stage events maintain the app-level bit.
+  ///   ([`Self::handle_gained_focus`], which also syncs the snapshot), then
+  ///   mark the snapshot as window-tracking-owned
+  ///   ([`LAST_FOCUS_FROM_WINDOW_TRACKING`]).
+  /// - loss edge (`focused=false`, last==W): the blur write face (only while
+  ///   the mirror bit still reports focused) + snapshot ->
+  ///   [`NO_FOCUSED_WINDOW_ID`]. The snapshot clears even when the mirror
+  ///   entry is missing so a missed mirror write cannot leave it stuck.
+  ///   HAS_FOCUS is deliberately NOT touched (see [`Self::apply_blur`] note):
+  ///   only stage events maintain the app-level bit.
   /// - same-state edges (`focused=true` && last==W; `focused=false` &&
   ///   last!=W): swallowed -- zero WindowEvents, zero mirror writes.
   fn handle_pending_window_focus(
@@ -971,20 +1268,45 @@ impl<T: 'static> EventLoop<T> {
       // when ArkTS fast-switches and only reports the new ACTIVE (no
       // INACTIVE for P). Gate on the mirror bit so an already-blurred holder
       // is not double-blurred.
-      if last != 0 && super::window::mirror_focused_bit(last) {
+      if last != NO_FOCUSED_WINDOW_ID && super::window::mirror_focused_bit(last) {
         Self::apply_blur(event_loop_cell, last);
       }
       Self::handle_gained_focus(event_loop_cell, window_id);
+      LAST_FOCUS_FROM_WINDOW_TRACKING.store(true, Ordering::Relaxed);
     } else {
-      if last != window_id || !super::window::mirror_focused_bit(window_id) {
+      if last != window_id {
         // Stale/unknown blur edge: the recorded holder is someone else (or
-        // nothing), or the holder was already blurred by the matching stage
-        // event -- swallow so a replayed INACTIVE cannot double-blur.
+        // nothing) -- swallow so a replayed INACTIVE cannot double-blur.
         return;
       }
-      Self::apply_blur(event_loop_cell, window_id);
-      LAST_FOCUSED_WINDOW_ID.store(0, Ordering::Relaxed);
+      // Only blur while the holder still reports focused; clear the snapshot
+      // regardless so a missing mirror entry cannot leave it stuck.
+      if super::window::mirror_focused_bit(window_id) {
+        Self::apply_blur(event_loop_cell, window_id);
+      }
+      LAST_FOCUSED_WINDOW_ID.store(NO_FOCUSED_WINDOW_ID, Ordering::Relaxed);
+      LAST_FOCUS_FROM_WINDOW_TRACKING.store(false, Ordering::Relaxed);
     }
+  }
+
+  /// Release the shared focus snapshot when a window is destroyed: if
+  /// `window_id` is the recorded holder, blur it (only while its mirror bit
+  /// still reports focused, matching [`Self::apply_blur`]'s callers), clear
+  /// the app-level [`HAS_FOCUS`] bit, and reset the snapshot and its source
+  /// flag so a recycled or surviving id cannot inherit stale focus state.
+  fn forget_destroyed_focus(
+    event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
+    window_id: i64,
+  ) {
+    if LAST_FOCUSED_WINDOW_ID.load(Ordering::Relaxed) != window_id {
+      return;
+    }
+    if super::window::mirror_focused_bit(window_id) {
+      Self::apply_blur(event_loop_cell, window_id);
+    }
+    HAS_FOCUS.store(false, Ordering::Relaxed);
+    LAST_FOCUSED_WINDOW_ID.store(NO_FOCUSED_WINDOW_ID, Ordering::Relaxed);
+    LAST_FOCUS_FROM_WINDOW_TRACKING.store(false, Ordering::Relaxed);
   }
 
   pub fn run<F>(self, event_handler: F) -> ()
@@ -1048,11 +1370,13 @@ impl<T: 'static> EventLoop<T> {
       // `Window::close` that resolved Ok (including the idempotent
       // already-gone ack) come back here as synthesized Destroyed events, so
       // the embedding runtime's confirmation executor also runs for paths
-      // where the ability's `WindowCloseRequested` loopback cannot fire
-      // (window already destroyed -> no fresh aboutToDisappear). Idempotent
-      // downstream: a loopback CloseRequested for the same window is absorbed
-      // by the executor's remove-or-early-exit.
+      // where the ArkTS `WindowDestroy` event loopback (channel (b)) cannot
+      // fire (window already destroyed on the ArkTS side -> nothing left to
+      // report). Idempotent downstream: a `WindowDestroy` for the same window
+      // is absorbed by the executor's remove-or-early-exit.
       for confirmed_id in drain_destroy_confirmations() {
+        Self::clear_pinch_baseline(confirmed_id);
+        Self::forget_destroyed_focus(&event_loop_cell, confirmed_id);
         call_event_handler!(
           event_loop_cell,
           event::Event::WindowEvent {
@@ -1142,12 +1466,22 @@ impl<T: 'static> EventLoop<T> {
         }
         MainEvent::WindowRedraw(_interval) => {
           // #145: the redraw event carries no window id — it is the primary
-          // XComponent frame callback (Float sub-windows emit
-          // SubWindowRedraw { window_id, .. }, and in webview apps the Web
-          // overlays the render node, so RedrawRequested stays primary).
+          // XComponent frame callback (the id-0 bootstrap UIAbility window's
+          // render surface). Native XComponents in every other window (Float
+          // sub-windows, spawned UIAbility windows) emit SubWindowRedraw with
+          // their own window id (arm below).
           call_event_handler!(
             event_loop_cell,
             event::Event::RedrawRequested(window::WindowId(WindowId(0)))
+          );
+        }
+        MainEvent::SubWindowRedraw { window_id, .. } => {
+          // Native XComponent frame callbacks from any window other than the
+          // id-0 bootstrap window carry the owning window id; route the redraw
+          // request to that window.
+          call_event_handler!(
+            event_loop_cell,
+            event::Event::RedrawRequested(window::WindowId(WindowId(window_id)))
           );
         }
         MainEvent::ContentRectChange(content_rect) => {
@@ -1234,12 +1568,14 @@ impl<T: 'static> EventLoop<T> {
           }
         }
         // Phase 4 (design.md D5): focus is a per-UIAbility-instance stage
-        // event — route by the gaining instance's window id so a spawned
-        // window's tauri Focused listeners fire. HAS_FOCUS stays a single
-        // app-level bit: when a spawned instance gains focus the primary
-        // receives the matching LostFocus half of the pair, keeping the
-        // bit in step; read sites are unchanged. The helper also performs
-        // the R21 stale-modifier reset (issue #137) before Focused(true).
+        // event, and the ability currently emits `window_id` 0 for stage
+        // events, so this arm addresses the primary window. Per-window focus
+        // for sub-windows and independent UIAbility windows arrives through
+        // `MainEvent::WindowFocusChanged` below. HAS_FOCUS stays a single
+        // app-level bit: a stage GainedFocus sets it and the matching stage
+        // LostFocus clears it, so the bit stays in step; read sites are
+        // unchanged. The helper also performs the R21 stale-modifier reset
+        // (issue #137) before Focused(true).
         MainEvent::GainedFocus { window_id } => {
           Self::handle_gained_focus(&event_loop_cell, window_id)
         }
@@ -1253,8 +1589,9 @@ impl<T: 'static> EventLoop<T> {
           Self::handle_pending_window_focus(&event_loop_cell, window_id, focused)
         }
         MainEvent::LostFocus { window_id } => {
-          // Phase 4 (design.md D5): mirror of GainedFocus — route by the
-          // losing instance's window id; HAS_FOCUS stays app-level.
+          // Phase 4 (design.md D5): mirror of GainedFocus — the ability
+          // currently emits `window_id` 0 for stage events (the primary
+          // window's id); HAS_FOCUS stays app-level.
           //
           // The modifier set is deliberately NOT cleared or dispatched here
           // (rationale at handle_gained_focus): the process-global
@@ -1266,13 +1603,12 @@ impl<T: 'static> EventLoop<T> {
           // still report the stale set via the deprecated `modifiers`
           // field — including on not-yet-refocused windows; the next
           // focus gainer is the correction point.
-          HAS_FOCUS.store(false, Ordering::Relaxed);
-          // #180(a) (design D7): the blur write face is shared with the sub-window
-          // drain's paired-blur synthesis (apply_blur), and the shared
-          // change-edge snapshot records the holder clearing so cross-path
-          // duplicate edges dedup the same way.
-          Self::apply_blur(&event_loop_cell, window_id);
-          LAST_FOCUSED_WINDOW_ID.store(0, Ordering::Relaxed);
+          //
+          // #180(a) (design D7): blur/snapshot updates go through the shared
+          // focus edge record so a stage LostFocus duplicate of an already
+          // handled per-window blur (or a stale loss for a non-holder) does
+          // not dispatch a second Focused(false) or clobber the live holder.
+          Self::handle_lost_focus(&event_loop_cell, window_id);
         }
         MainEvent::ConfigChanged(config) => {
           // Configuration changes are app-level (EnvironmentCallback), not tied to a
@@ -1421,7 +1757,9 @@ impl<T: 'static> EventLoop<T> {
           // #146: system window status arrives as a first-class event; apply
           // it straight to the registered window mirror.
           let mirror = {
-            let mut mirrors = WINDOW_MIRRORS.lock().expect("WINDOW_MIRRORS poisoned");
+            let mut mirrors = WINDOW_MIRRORS
+              .lock()
+              .unwrap_or_else(|poisoned| poisoned.into_inner());
             match mirrors.get(&window_id) {
               Some(weak) => match weak.upgrade() {
                 Some(mirror) => Some(mirror),
@@ -1472,24 +1810,16 @@ impl<T: 'static> EventLoop<T> {
           // ability). Sub-window close requests arrive separately as
           // MainEvent::WindowCloseRequested, and destroy confirmations for
           // tao-initiated closes are synthesized by drain_destroy_confirmations().
-          call_event_handler!(
-            event_loop_cell,
-            event::Event::WindowEvent {
-              window_id: window::WindowId(WindowId(window_id)),
-              event: event::WindowEvent::CloseRequested,
-            }
-          );
-          // Also dispatch Destroyed so tauri-runtime-wry can clean up the window.
-          call_event_handler!(
-            event_loop_cell,
-            event::Event::WindowEvent {
-              window_id: window::WindowId(WindowId(window_id)),
-              event: event::WindowEvent::Destroyed,
-            }
-          );
+          // Dispatches CloseRequested, drops the pinch baseline, releases the
+          // focus snapshot, and dispatches Destroyed so tauri-runtime-wry can
+          // clean up the window.
+          Self::handle_window_destroy(&event_loop_cell, window_id);
         }
         MainEvent::Destroy => {
-          call_event_handler!(event_loop_cell, event::Event::LoopDestroyed);
+          Self::dispatch_loop_destroyed_once(
+            &window_target.p.loop_destroyed_sent,
+            &event_loop_cell,
+          );
         }
         MainEvent::PrepareToTerminate { answer } => {
           // PC/2in1 pre-close probe (UIAbility.onPrepareToTerminateAsync, issue
@@ -1565,8 +1895,11 @@ impl<T: 'static> EventLoop<T> {
         }
       };
 
-      if window_target.p.exit.get() {
-        call_event_handler!(event_loop_cell, event::Event::LoopDestroyed);
+      if window_target.p.exit.get() && !window_target.p.terminated.get() {
+        Self::dispatch_loop_destroyed_once(
+          &window_target.p.loop_destroyed_sent,
+          &event_loop_cell,
+        );
         // Migrate from OpenHarmonyApp::exit(0) (removed) to
         // AppControlExt::terminate(env, 0) (MainThreadSync bridge call).
         // run_loop callbacks execute on the N-API main thread; the embedding
@@ -1578,10 +1911,21 @@ impl<T: 'static> EventLoop<T> {
         // dropped here and the process always exits with 0.
         if let Some(env) = super::ohos_main_thread_env() {
           if let Err(e) = app.terminate(&env, 0) {
+            // Keep the env and retry on the next MainEvent instead of
+            // turning a transient terminate error into a permanent one
+            // (p.exit stays set).
             log::warn!("[tao-ohos] terminate failed: {:?}", e);
+          } else {
+            window_target.p.terminated.set(true);
+            super::clear_ohos_main_thread_env();
           }
         } else {
-          log::warn!("[tao-ohos] terminate failed: main thread Env not available");
+          // The env is published once from the NAPI init entry; once missing
+          // nothing in run_loop can supply it, so treat as terminal.
+          window_target.p.terminated.set(true);
+          log::warn!(
+            "[tao-ohos] terminate failed: main thread Env not available (set_ohos_main_thread_env must be called from the NAPI init entry)"
+          );
         }
       }
     });
@@ -1626,6 +1970,14 @@ pub struct EventLoopWindowTarget<T: 'static> {
   pub(crate) app: OpenHarmonyApp,
   pub(crate) bridge_executor: BridgeExecutor,
   exit: Cell<bool>,
+  /// Set once termination has been delivered (successfully terminated, or
+  /// terminally unavailable main-thread Env) so later MainEvents do not
+  /// re-dispatch LoopDestroyed or repeat the warning while p.exit stays set.
+  terminated: Cell<bool>,
+  /// Set once the exit check dispatched LoopDestroyed, so when terminate()
+  /// fails and a later MainEvent retries it, LoopDestroyed is not delivered
+  /// a second time.
+  loop_destroyed_sent: Cell<bool>,
   _marker: std::marker::PhantomData<T>,
 }
 
@@ -1716,8 +2068,31 @@ mod input_tests {
   use openharmony_ability::xcomponent::{
     EventSource, KeyCode as OhosKeyCode, KeyEventData, TouchEventData, TouchPointData,
   };
-  use openharmony_ability::TextInputEventData;
+  use openharmony_ability::{GesturePhase, TextInputEventData, TouchInputData};
   use std::sync::Mutex;
+
+  /// Since openharmony-ability #150 `XComponentInputEvent::Touch` carries the
+  /// owned `TouchInputData`; these tests build the raw binding struct and
+  /// convert it here (mirrors `TouchInputData::from_xcomponent` without a
+  /// screen origin).
+  fn touch_input(data: TouchEventData) -> TouchInputData {
+    TouchInputData {
+      source: data.source,
+      id: data.id,
+      screen_x: data.screen_x,
+      screen_y: data.screen_y,
+      x: data.x,
+      y: data.y,
+      event_type: data.event_type,
+      size: data.size,
+      force: data.force,
+      device_id: data.device_id,
+      timestamp: data.timestamp,
+      touch_points: data.touch_points,
+      num_points: data.num_points,
+      stylus: None,
+    }
+  }
 
   type LoopCell<T> = Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>;
 
@@ -1921,6 +2296,8 @@ mod input_tests {
         UIInputToolType::Mouse,
         0.0,
         3.0,
+        None,
+        None,
       );
     });
     assert_eq!(
@@ -1944,6 +2321,8 @@ mod input_tests {
         UIInputToolType::Touchpad,
         10.0,
         20.0,
+        None,
+        None,
       );
     });
     assert_eq!(
@@ -1962,9 +2341,662 @@ mod input_tests {
         UIInputToolType::Mouse,
         0.0,
         0.0,
+        None,
+        None,
       );
     });
     assert!(evs.is_empty());
+  }
+
+  #[test]
+  fn axis_pinch_zoom_in_and_out_emit_ctrl_wheel() {
+    // Same process-global discipline as axis_mouse_wheel_uses_line_delta.
+    let _guard = super::super::window::WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set_modifiers(ModifiersState::empty());
+    let evs = run_collected(|cell| {
+      // Start itself carries the baseline scale (1.0) and emits nothing.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.0),
+        Some(GesturePhase::Start),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.5),
+        Some(GesturePhase::Update),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(0.5),
+        Some(GesturePhase::Update),
+      );
+      // End must not synthesize a zoom wheel event even if it repeats a scale.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(0.5),
+        Some(GesturePhase::End),
+      );
+    });
+    assert_eq!(
+      evs,
+      vec![
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+        "MouseWheel(LineDelta(0.0, -1.0),ctrl=true)".to_string(),
+      ]
+    );
+    set_modifiers(ModifiersState::empty());
+  }
+
+  #[test]
+  fn axis_pinch_cumulative_scale_emits_only_on_direction_change() {
+    // Cumulative scale (relative to gesture start) must be compared against
+    // the previous event, not against 1.0: a pinch that stays above 1.0 but
+    // shrinks between events is zooming out.
+    let _guard = super::super::window::WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set_modifiers(ModifiersState::empty());
+    let evs = run_collected(|cell| {
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.0),
+        Some(GesturePhase::Start),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.5),
+        Some(GesturePhase::Update),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.3),
+        Some(GesturePhase::Update),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.1),
+        Some(GesturePhase::Update),
+      );
+      // An unchanged scale must not emit.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.1),
+        Some(GesturePhase::Update),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.1),
+        Some(GesturePhase::End),
+      );
+      // After End the baseline resets to 1.0, so this phase-less event is
+      // measured from 1.0 and zooms in. A stale 1.1 baseline would instead
+      // report zoom-out (1.05 < 1.1), making a missing reset fail the vector.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.05),
+        None,
+      );
+      // Clear that phase-less baseline too so the test leaves no state behind.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.05),
+        Some(GesturePhase::End),
+      );
+    });
+    assert_eq!(
+      evs,
+      vec![
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+        "MouseWheel(LineDelta(0.0, -1.0),ctrl=true)".to_string(),
+        "MouseWheel(LineDelta(0.0, -1.0),ctrl=true)".to_string(),
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+      ]
+    );
+    set_modifiers(ModifiersState::empty());
+  }
+
+  #[test]
+  fn axis_pinch_baselines_are_per_window() {
+    let _guard = super::super::window::WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set_modifiers(ModifiersState::empty());
+    let evs = run_collected(|cell| {
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.0),
+        Some(GesturePhase::Start),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.5),
+        Some(GesturePhase::Update),
+      );
+      // A non-pinch axis event in another window never touches pinch
+      // baselines (window 0's stays intact).
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(1)),
+        UIInputToolType::Mouse,
+        0.0,
+        0.0,
+        None,
+        None,
+      );
+      // Unchanged cumulative scale: still no tick for window 0.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.5),
+        Some(GesturePhase::Update),
+      );
+      // Start/End in window 1 must leave window 0's baseline intact.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(1)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.0),
+        Some(GesturePhase::Start),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(1)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.0),
+        Some(GesturePhase::End),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.6),
+        Some(GesturePhase::Update),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.6),
+        Some(GesturePhase::End),
+      );
+    });
+    assert_eq!(
+      evs,
+      vec![
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+      ]
+    );
+    set_modifiers(ModifiersState::empty());
+  }
+
+  #[test]
+  fn axis_pinch_slow_scale_accumulates_until_threshold() {
+    let _guard = super::super::window::WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set_modifiers(ModifiersState::empty());
+    let evs = run_collected(|cell| {
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.0),
+        Some(GesturePhase::Start),
+      );
+      for scale in [1.0004_f64, 1.0008, 1.0012, 1.0016, 1.0024] {
+        EventLoop::<()>::handle_axis_event(
+          cell,
+          window::WindowId(WindowId(0)),
+          UIInputToolType::Touchpad,
+          0.0,
+          0.0,
+          Some(scale),
+          Some(GesturePhase::Update),
+        );
+      }
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.0024),
+        Some(GesturePhase::End),
+      );
+    });
+    assert_eq!(
+      evs,
+      vec![
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+      ]
+    );
+    set_modifiers(ModifiersState::empty());
+  }
+
+  #[test]
+  fn axis_pinch_start_scale_sets_baseline() {
+    let _guard = super::super::window::WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set_modifiers(ModifiersState::empty());
+    let evs = run_collected(|cell| {
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.08),
+        Some(GesturePhase::Start),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.09),
+        Some(GesturePhase::Update),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.08),
+        Some(GesturePhase::Update),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.08),
+        Some(GesturePhase::End),
+      );
+    });
+    assert_eq!(
+      evs,
+      vec![
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+        "MouseWheel(LineDelta(0.0, -1.0),ctrl=true)".to_string(),
+      ]
+    );
+    set_modifiers(ModifiersState::empty());
+  }
+
+  #[test]
+  fn axis_non_pinch_event_does_not_clear_same_window_baseline() {
+    let _guard = super::super::window::WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set_modifiers(ModifiersState::empty());
+    let evs = run_collected(|cell| {
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.0),
+        Some(GesturePhase::Start),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.5),
+        Some(GesturePhase::Update),
+      );
+      // A plain axis event in the SAME window with no pinch axis arrives
+      // between pinch updates: it must not reset the pinch baseline.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        None,
+        None,
+      );
+      // Unchanged cumulative scale: no tick (baseline survived).
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.5),
+        Some(GesturePhase::Update),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.6),
+        Some(GesturePhase::Update),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.6),
+        Some(GesturePhase::End),
+      );
+    });
+    assert_eq!(
+      evs,
+      vec![
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+      ]
+    );
+    set_modifiers(ModifiersState::empty());
+  }
+
+  #[test]
+  fn axis_pinch_phaseless_gesture_reset_clears_stale_baseline() {
+    let _guard = super::super::window::WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set_modifiers(ModifiersState::empty());
+    PINCH_LAST_SCALE.with(|last| {
+      last.borrow_mut().remove(&0);
+    });
+    let evs = run_collected(|cell| {
+      // Gesture without Start/End phases (platform omitted them): baseline
+      // advances from 1.0 to 1.5 and emits one zoom-in tick.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.0),
+        None,
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.5),
+        None,
+      );
+      // The next gesture resets the cumulative scale to 1.0 without a Start
+      // phase: the stale 1.5 baseline is discarded silently instead of being
+      // read as a 1.5 -> 1.0 zoom-out tick.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.0),
+        None,
+      );
+      // A pinch-in after the reset compares against the fresh 1.0 baseline.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.2),
+        None,
+      );
+    });
+    assert_eq!(
+      evs,
+      vec![
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+      ]
+    );
+    set_modifiers(ModifiersState::empty());
+    PINCH_LAST_SCALE.with(|last| {
+      last.borrow_mut().remove(&0);
+    });
+  }
+
+  #[test]
+  fn axis_pinch_phaseless_reset_away_from_one_keeps_tick_direction() {
+    let _guard = super::super::window::WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set_modifiers(ModifiersState::empty());
+    PINCH_LAST_SCALE.with(|last| {
+      last.borrow_mut().remove(&0);
+    });
+    let evs = run_collected(|cell| {
+      // First phase-less gesture zooms in from 1.0 to 1.5.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.0),
+        None,
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.5),
+        None,
+      );
+      // Next gesture's first report is 1.1 (not 1.0): treat it as a fresh
+      // baseline instead of emitting a spurious 1.5 -> 1.1 zoom-out.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.1),
+        None,
+      );
+      // Continuing the new gesture zooms in from the fresh 1.1 baseline.
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.2),
+        None,
+      );
+    });
+    assert_eq!(
+      evs,
+      vec![
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+      ]
+    );
+    set_modifiers(ModifiersState::empty());
+    PINCH_LAST_SCALE.with(|last| {
+      last.borrow_mut().remove(&0);
+    });
+  }
+
+  /// Update-phase reports belong to a bracketed gesture and always use the
+  /// ratio against the previous scale: a direction reversal within the same
+  /// side emits reverse ticks instead of resetting the baseline silently.
+  #[test]
+  fn axis_pinch_update_phase_uses_cumulative_ratio_for_reversals() {
+    const W: i64 = 4242;
+    PINCH_LAST_SCALE.with(|last| {
+      last.borrow_mut().remove(&W);
+    });
+    assert_eq!(
+      EventLoop::<()>::pinch_zoom_delta(W, 1.5, Some(GesturePhase::Update)),
+      Some(1.0)
+    );
+    // Update back at 1.0: ratio 0.667 emits zoom-out, baseline moves to 1.0.
+    assert_eq!(
+      EventLoop::<()>::pinch_zoom_delta(W, 1.0, Some(GesturePhase::Update)),
+      Some(-1.0)
+    );
+    // Moving up again emits zoom-in from the new baseline.
+    assert_eq!(
+      EventLoop::<()>::pinch_zoom_delta(W, 1.2, Some(GesturePhase::Update)),
+      Some(1.0)
+    );
+    // Same-side move toward 1.0 in Update also emits the reverse tick.
+    PINCH_LAST_SCALE.with(|last| {
+      last.borrow_mut().insert(W, 1.5);
+    });
+    assert_eq!(
+      EventLoop::<()>::pinch_zoom_delta(W, 1.2, Some(GesturePhase::Update)),
+      Some(-1.0)
+    );
+    PINCH_LAST_SCALE.with(|last| {
+      last.borrow_mut().remove(&W);
+    });
+  }
+
+  #[test]
+  fn axis_pinch_destroy_cleanup_drops_window_baseline() {
+    let _guard = super::super::window::WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set_modifiers(ModifiersState::empty());
+    PINCH_LAST_SCALE.with(|last| {
+      last.borrow_mut().remove(&0);
+    });
+    let evs = run_collected(|cell| {
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.0),
+        Some(GesturePhase::Start),
+      );
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.5),
+        Some(GesturePhase::Update),
+      );
+      // Window destroyed mid-gesture: the real destroy path drops the
+      // per-window baseline.
+      EventLoop::<()>::handle_window_destroy(cell, 0);
+      // A later phase-less event at 1.0 must not compare against the stale
+      // 1.5 baseline (no zoom-out tick).
+      EventLoop::<()>::handle_axis_event(
+        cell,
+        window::WindowId(WindowId(0)),
+        UIInputToolType::Touchpad,
+        0.0,
+        0.0,
+        Some(1.0),
+        None,
+      );
+    });
+    assert_eq!(
+      evs,
+      vec![
+        "MouseWheel(LineDelta(0.0, 1.0),ctrl=true)".to_string(),
+        "Other".to_string(),
+        "Other".to_string(),
+      ]
+    );
+    assert!(PINCH_LAST_SCALE.with(|last| !last.borrow().contains_key(&0)));
+    set_modifiers(ModifiersState::empty());
+    PINCH_LAST_SCALE.with(|last| {
+      last.borrow_mut().remove(&0);
+    });
   }
 
   // ─── handle_input_event dispatch ─────────────────────────────────────
@@ -2018,7 +3050,7 @@ mod input_tests {
       EventLoop::<()>::handle_input_event(
         cell,
         0,
-        &InputEvent::XComponent(XComponentInputEvent::Touch(touch)),
+        &InputEvent::XComponent(XComponentInputEvent::Touch(touch_input(touch))),
       );
     });
     assert_eq!(
@@ -2050,7 +3082,7 @@ mod input_tests {
         EventLoop::<()>::handle_input_event(
           cell,
           0,
-          &InputEvent::XComponent(XComponentInputEvent::Touch(touch.clone())),
+          &InputEvent::XComponent(XComponentInputEvent::Touch(touch_input(touch.clone()))),
         );
       });
       assert_eq!(
@@ -2076,7 +3108,7 @@ mod input_tests {
       EventLoop::<()>::handle_input_event(
         cell,
         0,
-        &InputEvent::XComponent(XComponentInputEvent::Touch(touch)),
+        &InputEvent::XComponent(XComponentInputEvent::Touch(touch_input(touch))),
       );
     });
     assert!(evs.is_empty());
@@ -2188,6 +3220,9 @@ mod input_tests {
     let _guard = super::super::window::WINDOW_MIRRORS_TEST_LOCK
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let last_focus_before = LAST_FOCUSED_WINDOW_ID.load(Ordering::Relaxed);
+    let tracking_before = LAST_FOCUS_FROM_WINDOW_TRACKING.load(Ordering::Relaxed);
+    let has_focus_before = HAS_FOCUS.load(Ordering::Relaxed);
     set_modifiers(ModifiersState::empty());
     // Stale modifiers (e.g. CONTROL held when focus was lost) are cleared
     // with an observable ModifiersChanged dispatched BEFORE Focused(true)
@@ -2206,6 +3241,9 @@ mod input_tests {
     let evs = run_collected(|cell| EventLoop::<()>::handle_gained_focus(cell, 0));
     assert_eq!(evs, vec!["Focused(true)".to_string()]);
     set_modifiers(ModifiersState::empty());
+    LAST_FOCUSED_WINDOW_ID.store(last_focus_before, Ordering::Relaxed);
+    LAST_FOCUS_FROM_WINDOW_TRACKING.store(tracking_before, Ordering::Relaxed);
+    HAS_FOCUS.store(has_focus_before, Ordering::Relaxed);
   }
 
   // ─── IME events ──────────────────────────────────────────────────────
@@ -2317,7 +3355,7 @@ mod input_tests {
     EventLoop::<()>::handle_input_event(
       &cell,
       5,
-      &InputEvent::XComponent(XComponentInputEvent::Touch(touch)),
+      &InputEvent::XComponent(XComponentInputEvent::Touch(touch_input(touch))),
     );
     EventLoop::<()>::handle_input_event(&cell, 5, &key(OhosKeyCode::A, Action::Down));
     assert_eq!(
@@ -2347,7 +3385,7 @@ mod live_window_ids_tests {
   // The ohos directory is mounted as `platform_impl::platform`
   // (`#[path = "ohos/mod.rs"]` in platform_impl/mod.rs), so from this
   // module the sibling window module is two `super`s up.
-  use super::super::window::WindowStateMirror;
+  use super::super::window::{OHOSWindowKind, WindowStateMirror};
 
   #[test]
   fn live_window_ids_filters_dead_mirrors_and_falls_back_to_window_zero() {
@@ -2365,6 +3403,7 @@ mod live_window_ids_tests {
       maximized: std::sync::atomic::AtomicBool::new(false),
       minimized: std::sync::atomic::AtomicBool::new(false),
       focused: std::sync::atomic::AtomicBool::new(false),
+      kind: OHOSWindowKind::SubWindow,
     });
     {
       // Keyed removal, not a whole-registry clear: window.rs's mirror test
@@ -2401,7 +3440,7 @@ mod live_window_ids_tests {
 /// test cannot inherit our state.
 #[cfg(test)]
 mod focus_scale_tests {
-  use super::super::window::{WindowStateMirror, WINDOW_MIRRORS_TEST_LOCK};
+  use super::super::window::{OHOSWindowKind, WindowStateMirror, WINDOW_MIRRORS_TEST_LOCK};
   use super::*;
 
   type LoopCell<T> = Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>;
@@ -2431,7 +3470,15 @@ mod focus_scale_tests {
   /// Registers a live mirror for `window_id` with the given focused seed and
   /// returns the strong ref that keeps it alive.
   fn register_mirror(window_id: i64, focused: bool) -> Arc<WindowStateMirror> {
-    let mirror = Arc::new(WindowStateMirror::new(focused));
+    register_mirror_kind(window_id, OHOSWindowKind::SubWindow, focused)
+  }
+
+  fn register_mirror_kind(
+    window_id: i64,
+    kind: OHOSWindowKind,
+    focused: bool,
+  ) -> Arc<WindowStateMirror> {
+    let mirror = Arc::new(WindowStateMirror::new(kind, focused));
     WINDOW_MIRRORS
       .lock()
       .expect("WINDOW_MIRRORS poisoned")
@@ -2441,6 +3488,12 @@ mod focus_scale_tests {
 
   fn set_last_focused(window_id: i64) {
     LAST_FOCUSED_WINDOW_ID.store(window_id, Ordering::Relaxed);
+    LAST_FOCUS_FROM_WINDOW_TRACKING.store(false, Ordering::Relaxed);
+  }
+
+  fn set_last_focused_tracking(window_id: i64) {
+    LAST_FOCUSED_WINDOW_ID.store(window_id, Ordering::Relaxed);
+    LAST_FOCUS_FROM_WINDOW_TRACKING.store(true, Ordering::Relaxed);
   }
 
   fn last_focused() -> i64 {
@@ -2492,7 +3545,7 @@ mod focus_scale_tests {
     );
 
     HAS_FOCUS.store(has_focus_before, Ordering::Relaxed);
-    set_last_focused(0);
+    set_last_focused(NO_FOCUSED_WINDOW_ID);
     WINDOW_MIRRORS
       .lock()
       .expect("WINDOW_MIRRORS poisoned")
@@ -2533,7 +3586,7 @@ mod focus_scale_tests {
     );
 
     HAS_FOCUS.store(has_focus_before, Ordering::Relaxed);
-    set_last_focused(0);
+    set_last_focused(NO_FOCUSED_WINDOW_ID);
     WINDOW_MIRRORS
       .lock()
       .expect("WINDOW_MIRRORS poisoned")
@@ -2541,7 +3594,7 @@ mod focus_scale_tests {
   }
 
   /// UT for #180(a) (design D7 loss edge): a loss edge applies only when the
-  /// window is the recorded holder (blur write face + snapshot -> 0); a
+  /// window is the recorded holder (blur write face + snapshot -> sentinel); a
   /// repeat loss edge for a window that is no longer the holder is
   /// swallowed. HAS_FOCUS stays untouched by the drain path (stage events
   /// own the app-level bit).
@@ -2573,7 +3626,8 @@ mod focus_scale_tests {
       "swallowed blur must not clear the snapshot"
     );
 
-    // Holder blur: the blur write face + snapshot -> 0; HAS_FOCUS untouched.
+    // Holder blur: the blur write face + snapshot -> NO_FOCUSED_WINDOW_ID;
+    // HAS_FOCUS untouched.
     let events = run_collected::<()>(|cell| {
       EventLoop::<()>::handle_pending_window_focus(cell, W, false);
     });
@@ -2586,7 +3640,11 @@ mod focus_scale_tests {
       !mirror.focused.load(Ordering::SeqCst),
       "holder blur did not clear the focused bit"
     );
-    assert_eq!(last_focused(), 0, "holder blur must clear the snapshot");
+    assert_eq!(
+      last_focused(),
+      NO_FOCUSED_WINDOW_ID,
+      "holder blur must clear the snapshot"
+    );
     assert!(
       HAS_FOCUS.load(Ordering::Relaxed),
       "drain blur must not touch the app-level HAS_FOCUS"
@@ -2674,7 +3732,7 @@ mod focus_scale_tests {
     assert!(float_mirror.focused.load(Ordering::SeqCst));
 
     HAS_FOCUS.store(has_focus_before, Ordering::Relaxed);
-    set_last_focused(0);
+    set_last_focused(NO_FOCUSED_WINDOW_ID);
     WINDOW_MIRRORS
       .lock()
       .expect("WINDOW_MIRRORS poisoned")
@@ -2683,6 +3741,428 @@ mod focus_scale_tests {
       .lock()
       .expect("WINDOW_MIRRORS poisoned")
       .remove(&FLOAT);
+  }
+
+  /// The "none" sentinel must be distinct from the primary window's id 0:
+  /// a gain edge for window 0 is forwarded (not swallowed as a duplicate of
+  /// "none") and a loss edge for window 0 matches the holder and resets to
+  /// the sentinel.
+  #[test]
+  fn ut_focus_main_window_zero_edges_use_sentinel_distinct_from_none() {
+    let _guard = WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|p| p.into_inner());
+    const MAIN: i64 = 0;
+    let has_focus_before = HAS_FOCUS.load(Ordering::Relaxed);
+    let mirror = register_mirror(MAIN, false);
+    set_last_focused(NO_FOCUSED_WINDOW_ID);
+    if let Ok(mut m) = KEYBOARD_MODIFIERS.lock() {
+      *m = ModifiersState::empty();
+    }
+
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_pending_window_focus(cell, MAIN, true);
+    });
+    assert_eq!(
+      events,
+      vec![format!("focus:{MAIN}:true")],
+      "primary window gain must not be swallowed as a duplicate of none"
+    );
+    assert!(mirror.focused.load(Ordering::SeqCst));
+    assert_eq!(last_focused(), MAIN);
+
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_pending_window_focus(cell, MAIN, false);
+    });
+    assert_eq!(events, vec![format!("focus:{MAIN}:false")]);
+    assert!(!mirror.focused.load(Ordering::SeqCst));
+    assert_eq!(
+      last_focused(),
+      NO_FOCUSED_WINDOW_ID,
+      "primary window loss must clear the snapshot to the none sentinel"
+    );
+
+    HAS_FOCUS.store(has_focus_before, Ordering::Relaxed);
+    set_last_focused(NO_FOCUSED_WINDOW_ID);
+    WINDOW_MIRRORS
+      .lock()
+      .expect("WINDOW_MIRRORS poisoned")
+      .remove(&MAIN);
+  }
+
+  #[test]
+  fn ut_focus_loss_with_missing_mirror_clears_snapshot() {
+    let _guard = WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|p| p.into_inner());
+    const W: i64 = i64::MAX - 25;
+    let has_focus_before = HAS_FOCUS.load(Ordering::Relaxed);
+    set_last_focused(W);
+    // No mirror entry for W: the recorded holder's write was missed.
+    WINDOW_MIRRORS
+      .lock()
+      .expect("WINDOW_MIRRORS poisoned")
+      .remove(&W);
+
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_pending_window_focus(cell, W, false);
+    });
+    assert!(
+      events.is_empty(),
+      "missing mirror must not dispatch a blur that was never paired"
+    );
+    assert_eq!(
+      last_focused(),
+      NO_FOCUSED_WINDOW_ID,
+      "loss edge must clear the snapshot even when the mirror entry is missing"
+    );
+
+    // A later gain for the same window is not swallowed as a duplicate.
+    let mirror = register_mirror(W, false);
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_pending_window_focus(cell, W, true);
+    });
+    assert_eq!(events, vec![format!("focus:{W}:true")]);
+    assert!(mirror.focused.load(Ordering::SeqCst));
+
+    HAS_FOCUS.store(has_focus_before, Ordering::Relaxed);
+    set_last_focused(NO_FOCUSED_WINDOW_ID);
+    WINDOW_MIRRORS
+      .lock()
+      .expect("WINDOW_MIRRORS poisoned")
+      .remove(&W);
+  }
+
+  #[test]
+  fn ut_focus_stage_lost_focus_dedups_against_drain_blur_and_stale_holder() {
+    let _guard = WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|p| p.into_inner());
+    const W: i64 = i64::MAX - 26;
+    const OTHER: i64 = i64::MAX - 27;
+    let has_focus_before = HAS_FOCUS.load(Ordering::Relaxed);
+    let mirror = register_mirror(W, true);
+    let other_mirror = register_mirror(OTHER, true);
+    set_last_focused(W);
+    HAS_FOCUS.store(true, Ordering::Relaxed);
+
+    // Per-window loss arrives first: emits the single Focused(false).
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_pending_window_focus(cell, W, false);
+    });
+    assert_eq!(events, vec![format!("focus:{W}:false")]);
+    assert_eq!(last_focused(), NO_FOCUSED_WINDOW_ID);
+
+    // Stage LostFocus for the same window is a duplicate: no second blur,
+    // HAS_FOCUS still clears.
+    HAS_FOCUS.store(true, Ordering::Relaxed);
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_lost_focus(cell, W);
+    });
+    assert!(
+      events.is_empty(),
+      "duplicate stage LostFocus must not emit a second Focused(false)"
+    );
+    assert!(!HAS_FOCUS.load(Ordering::Relaxed));
+    assert_eq!(last_focused(), NO_FOCUSED_WINDOW_ID);
+
+    // Stale stage LostFocus for a non-holder while OTHER holds focus: W's own
+    // still-focused mirror bit must blur, while OTHER's mirror bit, snapshot,
+    // and HAS_FOCUS stay intact.
+    mirror.focused.store(true, Ordering::SeqCst);
+    set_last_focused(OTHER);
+    HAS_FOCUS.store(true, Ordering::Relaxed);
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_lost_focus(cell, W);
+    });
+    assert_eq!(events, vec![format!("focus:{W}:false")]);
+    assert!(
+      HAS_FOCUS.load(Ordering::Relaxed),
+      "stale stage LostFocus must not clear HAS_FOCUS while another window holds focus"
+    );
+    assert_eq!(
+      last_focused(),
+      OTHER,
+      "stale stage LostFocus must not clobber another holder"
+    );
+    assert!(other_mirror.focused.load(Ordering::SeqCst));
+    assert!(!mirror.focused.load(Ordering::SeqCst));
+
+    // A second stale stage LostFocus for W with its mirror already cleared is
+    // swallowed: no duplicate blur, OTHER still holds.
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_lost_focus(cell, W);
+    });
+    assert!(events.is_empty());
+    assert!(HAS_FOCUS.load(Ordering::Relaxed));
+    assert_eq!(last_focused(), OTHER);
+
+    HAS_FOCUS.store(has_focus_before, Ordering::Relaxed);
+    set_last_focused(NO_FOCUSED_WINDOW_ID);
+    WINDOW_MIRRORS
+      .lock()
+      .expect("WINDOW_MIRRORS poisoned")
+      .remove(&W);
+    WINDOW_MIRRORS
+      .lock()
+      .expect("WINDOW_MIRRORS poisoned")
+      .remove(&OTHER);
+  }
+
+  /// A stage LostFocus for another window while a per-window-tracked sub-window
+  /// holds focus is the app-level loss: the tracked holder is blurred, its
+  /// snapshot cleared, and HAS_FOCUS cleared instead of staying stuck on.
+  #[test]
+  fn ut_focus_stage_lost_focus_releases_tracking_holder() {
+    let _guard = WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|p| p.into_inner());
+    const FLOAT: i64 = i64::MAX - 28;
+    const STAGE: i64 = i64::MAX - 29;
+    let has_focus_before = HAS_FOCUS.load(Ordering::Relaxed);
+    let float_mirror = register_mirror(FLOAT, false);
+    let stage_mirror = register_mirror(STAGE, false);
+    set_last_focused(NO_FOCUSED_WINDOW_ID);
+    HAS_FOCUS.store(true, Ordering::Relaxed);
+    if let Ok(mut m) = KEYBOARD_MODIFIERS.lock() {
+      *m = ModifiersState::empty();
+    }
+
+    // Sub-window gains via the per-window tracking path.
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_pending_window_focus(cell, FLOAT, true);
+    });
+    assert_eq!(events, vec![format!("focus:{FLOAT}:true")]);
+    assert_eq!(last_focused(), FLOAT);
+    assert!(LAST_FOCUS_FROM_WINDOW_TRACKING.load(Ordering::Relaxed));
+    assert!(float_mirror.focused.load(Ordering::SeqCst));
+
+    // Stage inactive for the primary instance (another window): app-level
+    // loss releases the tracked holder.
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_lost_focus(cell, STAGE);
+    });
+    assert_eq!(events, vec![format!("focus:{FLOAT}:false")]);
+    assert!(!HAS_FOCUS.load(Ordering::Relaxed));
+    assert_eq!(last_focused(), NO_FOCUSED_WINDOW_ID);
+    assert!(!LAST_FOCUS_FROM_WINDOW_TRACKING.load(Ordering::Relaxed));
+    assert!(!float_mirror.focused.load(Ordering::SeqCst));
+    assert!(!stage_mirror.focused.load(Ordering::SeqCst));
+
+    // A repeat stage loss is a no-op (nothing left focused).
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_lost_focus(cell, STAGE);
+    });
+    assert!(events.is_empty());
+    assert!(!HAS_FOCUS.load(Ordering::Relaxed));
+
+    HAS_FOCUS.store(has_focus_before, Ordering::Relaxed);
+    set_last_focused(NO_FOCUSED_WINDOW_ID);
+    WINDOW_MIRRORS
+      .lock()
+      .expect("WINDOW_MIRRORS poisoned")
+      .remove(&FLOAT);
+    WINDOW_MIRRORS
+      .lock()
+      .expect("WINDOW_MIRRORS poisoned")
+      .remove(&STAGE);
+  }
+
+  /// A stage LostFocus for another instance while a per-window-tracked
+  /// independent UIAbility window holds focus must not release that holder:
+  /// it has its own stage/focus lifetime. Only the losing window's focused
+  /// mirror bit is cleared when stale.
+  #[test]
+  fn ut_focus_stage_lost_focus_keeps_independent_uiability_holder() {
+    let _guard = WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|p| p.into_inner());
+    const HOLDER: i64 = i64::MAX - 32;
+    const STAGE: i64 = i64::MAX - 33;
+    let has_focus_before = HAS_FOCUS.load(Ordering::Relaxed);
+    let last_before = LAST_FOCUSED_WINDOW_ID.load(Ordering::Relaxed);
+    let tracking_before = LAST_FOCUS_FROM_WINDOW_TRACKING.load(Ordering::Relaxed);
+    let holder_mirror = register_mirror_kind(HOLDER, OHOSWindowKind::UIAbility, false);
+    let stage_mirror = register_mirror(STAGE, true);
+    set_last_focused(NO_FOCUSED_WINDOW_ID);
+    HAS_FOCUS.store(true, Ordering::Relaxed);
+
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_pending_window_focus(cell, HOLDER, true);
+    });
+    assert_eq!(events, vec![format!("focus:{HOLDER}:true")]);
+    assert_eq!(last_focused(), HOLDER);
+    assert!(LAST_FOCUS_FROM_WINDOW_TRACKING.load(Ordering::Relaxed));
+
+    // Another window's stage goes inactive (STAGE mirror is still focused):
+    // the independent holder stays focused/recorded, HAS_FOCUS stays set,
+    // and only STAGE is blurred.
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_lost_focus(cell, STAGE);
+    });
+    assert_eq!(events, vec![format!("focus:{STAGE}:false")]);
+    assert!(holder_mirror.focused.load(Ordering::SeqCst));
+    assert!(!stage_mirror.focused.load(Ordering::SeqCst));
+    assert_eq!(last_focused(), HOLDER);
+    assert!(LAST_FOCUS_FROM_WINDOW_TRACKING.load(Ordering::Relaxed));
+    assert!(HAS_FOCUS.load(Ordering::Relaxed));
+
+    HAS_FOCUS.store(has_focus_before, Ordering::Relaxed);
+    LAST_FOCUSED_WINDOW_ID.store(last_before, Ordering::Relaxed);
+    LAST_FOCUS_FROM_WINDOW_TRACKING.store(tracking_before, Ordering::Relaxed);
+    WINDOW_MIRRORS
+      .lock()
+      .expect("WINDOW_MIRRORS poisoned")
+      .remove(&HOLDER);
+    WINDOW_MIRRORS
+      .lock()
+      .expect("WINDOW_MIRRORS poisoned")
+      .remove(&STAGE);
+  }
+
+  /// Destroying the recorded focus holder blurs it (while its mirror bit is
+  /// still focused) and resets the snapshot and source flag.
+  #[test]
+  fn ut_focus_destroyed_holder_clears_snapshot() {
+    let _guard = WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|p| p.into_inner());
+    const HOLDER: i64 = i64::MAX - 30;
+    const OTHER: i64 = i64::MAX - 31;
+    let has_focus_before = HAS_FOCUS.load(Ordering::Relaxed);
+    let holder_mirror = register_mirror(HOLDER, true);
+    let other_mirror = register_mirror(OTHER, true);
+    set_last_focused_tracking(HOLDER);
+    HAS_FOCUS.store(true, Ordering::Relaxed);
+
+    // Destroying a non-holder leaves the holder and HAS_FOCUS untouched.
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_window_destroy(cell, OTHER);
+    });
+    assert!(events.is_empty());
+    assert_eq!(last_focused(), HOLDER);
+    assert!(LAST_FOCUS_FROM_WINDOW_TRACKING.load(Ordering::Relaxed));
+    assert!(holder_mirror.focused.load(Ordering::SeqCst));
+    assert!(HAS_FOCUS.load(Ordering::Relaxed));
+
+    // Destroying the holder blurs it and clears the snapshot, source, and
+    // app-level HAS_FOCUS bit.
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_window_destroy(cell, HOLDER);
+    });
+    assert_eq!(events, vec![format!("focus:{HOLDER}:false")]);
+    assert!(!holder_mirror.focused.load(Ordering::SeqCst));
+    assert_eq!(last_focused(), NO_FOCUSED_WINDOW_ID);
+    assert!(!LAST_FOCUS_FROM_WINDOW_TRACKING.load(Ordering::Relaxed));
+    assert!(!HAS_FOCUS.load(Ordering::Relaxed));
+
+    HAS_FOCUS.store(has_focus_before, Ordering::Relaxed);
+    set_last_focused(NO_FOCUSED_WINDOW_ID);
+    WINDOW_MIRRORS
+      .lock()
+      .expect("WINDOW_MIRRORS poisoned")
+      .remove(&HOLDER);
+    WINDOW_MIRRORS
+      .lock()
+      .expect("WINDOW_MIRRORS poisoned")
+      .remove(&OTHER);
+    let _ = other_mirror;
+  }
+
+  /// A new window seeds its focused mirror bit only when the app-level focus
+  /// snapshot names it (or names nothing and it is the primary window id 0);
+  /// a sub-window created while another window holds focus stays unfocused.
+  #[test]
+  fn ut_window_seeds_focused_follows_focus_snapshot() {
+    let _guard = WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|p| p.into_inner());
+    let has_focus_before = HAS_FOCUS.load(Ordering::Relaxed);
+    let last_before = LAST_FOCUSED_WINDOW_ID.load(Ordering::Relaxed);
+    let tracking_before = LAST_FOCUS_FROM_WINDOW_TRACKING.load(Ordering::Relaxed);
+
+    HAS_FOCUS.store(true, Ordering::Relaxed);
+    set_last_focused(0);
+    assert!(window_seeds_focused(0));
+    assert!(!window_seeds_focused(7));
+
+    set_last_focused(7);
+    assert!(window_seeds_focused(7));
+    assert!(!window_seeds_focused(0));
+
+    set_last_focused(NO_FOCUSED_WINDOW_ID);
+    assert!(window_seeds_focused(0));
+    assert!(!window_seeds_focused(7));
+
+    HAS_FOCUS.store(false, Ordering::Relaxed);
+    set_last_focused(7);
+    assert!(!window_seeds_focused(7));
+
+    HAS_FOCUS.store(has_focus_before, Ordering::Relaxed);
+    LAST_FOCUSED_WINDOW_ID.store(last_before, Ordering::Relaxed);
+    LAST_FOCUS_FROM_WINDOW_TRACKING.store(tracking_before, Ordering::Relaxed);
+  }
+
+  /// The shared idempotency helper behind loop teardown delivers
+  /// `LoopDestroyed` once per flag: both the `MainEvent::Destroy` path and
+  /// the `ControlFlow::Exit` retry path call it with their own flag cell, and
+  /// a repeated call on the same cell is a no-op.
+  #[test]
+  fn ut_loop_destroyed_once_flag_is_shared() {
+    let flag = Cell::new(false);
+    let out: Arc<std::sync::Mutex<usize>> = Arc::new(std::sync::Mutex::new(0));
+    let sink = out.clone();
+    let cell: LoopCell<()> = Arc::new(RefCell::new(Some(Box::new(move |e: event::Event<()>| {
+      if matches!(e, event::Event::LoopDestroyed) {
+        *sink.lock().expect("loop sink poisoned") += 1;
+      }
+    }))));
+    assert!(EventLoop::<()>::dispatch_loop_destroyed_once(&flag, &cell));
+    assert!(!EventLoop::<()>::dispatch_loop_destroyed_once(&flag, &cell));
+    assert!(!EventLoop::<()>::dispatch_loop_destroyed_once(&flag, &cell));
+    assert_eq!(*out.lock().expect("loop sink poisoned"), 1);
+
+    // A pre-set flag skips delivery.
+    let pre_set = Cell::new(true);
+    assert!(!EventLoop::<()>::dispatch_loop_destroyed_once(&pre_set, &cell));
+    assert_eq!(*out.lock().expect("loop sink poisoned"), 1);
+  }
+
+  /// The real window-destroy helper drops the pinch baseline and releases the
+  /// focus snapshot in one path.
+  #[test]
+  fn ut_window_destroy_clears_baseline_and_focus() {
+    let _guard = WINDOW_MIRRORS_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|p| p.into_inner());
+    const W: i64 = i64::MAX - 34;
+    let has_focus_before = HAS_FOCUS.load(Ordering::Relaxed);
+    let last_before = LAST_FOCUSED_WINDOW_ID.load(Ordering::Relaxed);
+    let tracking_before = LAST_FOCUS_FROM_WINDOW_TRACKING.load(Ordering::Relaxed);
+    PINCH_LAST_SCALE.with(|last| {
+      last.borrow_mut().insert(W, 1.5);
+    });
+    let mirror = register_mirror(W, true);
+    set_last_focused_tracking(W);
+    HAS_FOCUS.store(true, Ordering::Relaxed);
+
+    let events = run_collected::<()>(|cell| {
+      EventLoop::<()>::handle_window_destroy(cell, W);
+    });
+    assert_eq!(events, vec![format!("focus:{W}:false")]);
+    assert!(!mirror.focused.load(Ordering::SeqCst));
+    assert_eq!(last_focused(), NO_FOCUSED_WINDOW_ID);
+    assert!(!LAST_FOCUS_FROM_WINDOW_TRACKING.load(Ordering::Relaxed));
+    assert!(!HAS_FOCUS.load(Ordering::Relaxed));
+    assert!(PINCH_LAST_SCALE.with(|last| !last.borrow().contains_key(&W)));
+
+    HAS_FOCUS.store(has_focus_before, Ordering::Relaxed);
+    LAST_FOCUSED_WINDOW_ID.store(last_before, Ordering::Relaxed);
+    LAST_FOCUS_FROM_WINDOW_TRACKING.store(tracking_before, Ordering::Relaxed);
+    WINDOW_MIRRORS
+      .lock()
+      .expect("WINDOW_MIRRORS poisoned")
+      .remove(&W);
   }
 
   /// UT for #180 (design D8): the same scale value forwarded repeatedly

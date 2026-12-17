@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use openharmony_ability::window::{
-  set_cursor_grab, set_window_privacy_mode, WindowCreateParams,
+  set_cursor_grab, set_window_privacy_mode, WindowCreateParams, WindowGeometry,
 };
 use openharmony_ability::{Configuration, OpenHarmonyApp, Rect};
 use openharmony_ability_plugin_window::WindowExt;
@@ -16,7 +16,7 @@ use crate::window::{self, Fullscreen, ResizeDirection, Theme, WindowSizeConstrai
 
 use super::event_loop::{
   cursor_position_from_app, effective_theme, monitor_from_point_for_app, spawn_set_app_theme,
-  BridgeExecutor, EventLoopWindowTarget, HAS_FOCUS, LAST_DISPATCHED_RECTS,
+  window_seeds_focused, BridgeExecutor, EventLoopWindowTarget, HAS_FOCUS, LAST_DISPATCHED_RECTS,
 };
 use super::monitor::MonitorHandle;
 
@@ -115,23 +115,28 @@ pub(crate) struct WindowStateMirror {
   /// `Window::is_focused()` -- that stays on the app-level HAS_FOCUS static
   /// (changing the read source was explicitly out of scope for #173).
   pub(crate) focused: AtomicBool,
+  /// Window kind this mirror belongs to. The event-loop focus arms use it to
+  /// tell a SubWindow holder (tied to the primary stage) from an independent
+  /// UIAbility window holder (its own stage and focus lifetime).
+  pub(crate) kind: OHOSWindowKind,
 }
 
 impl WindowStateMirror {
-  pub(crate) fn new(focused: bool) -> Self {
+  pub(crate) fn new(kind: OHOSWindowKind, focused: bool) -> Self {
     Self {
       visible: AtomicBool::new(true),
       fullscreen: AtomicBool::new(false),
       maximized: AtomicBool::new(false),
       minimized: AtomicBool::new(false),
       focused: AtomicBool::new(focused),
+      kind,
     }
   }
 
   /// Backfills system window status (issue 5, 5.3): applies a raw OHOS
-  /// `WindowStatusType` to the mirror bits. Owned by tao — the event loop
-  /// drain applies `drain_pending_window_status` entries through the
-  /// [`WINDOW_MIRRORS`] registry.
+  /// `WindowStatusType` to the mirror bits. Called by the event loop's
+  /// `MainEvent::WindowStatusChanged` arm with the mirror resolved through
+  /// the [`WINDOW_MIRRORS`] registry.
   pub(crate) fn apply_window_status(&self, status: i32) {
     match WindowStatus::from(status) {
       WindowStatus::FullScreen => {
@@ -177,11 +182,11 @@ impl WindowStateMirror {
 }
 
 /// Live window state mirrors keyed by OHOS window id (0 = main window).
-/// Populated by `Window::new`, removed on `Drop` (with lazy cleanup of dead
-/// entries in the event loop drain). The drain at the start of each MainEvent
-/// dispatch in `run_loop` applies `drain_pending_window_status` entries and
-/// synthesizes `CloseRequested` events for `drain_pending_window_closes`
-/// through this registry / window ids.
+/// Populated by `Window::new` and removed on `Drop`; the
+/// `MainEvent::WindowStatusChanged` arm lazily removes dead entries it
+/// encounters. That arm applies system window status to the resolved mirror,
+/// and the event-loop focus arms write the per-window focused bit through
+/// [`set_mirror_focused`].
 pub(crate) static WINDOW_MIRRORS: std::sync::LazyLock<
   std::sync::Mutex<std::collections::HashMap<i64, std::sync::Weak<WindowStateMirror>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -206,6 +211,17 @@ std::thread_local! {
   /// harmless: window ids are monotonically allocated and never reused, so a
   /// stale handler is unreachable (same reasoning as the `Drop` cleanup of
   /// `LAST_DISPATCHED_RECTS`).
+  ///
+  /// Raw tao embedder contract: the deferral matches the desktop tao/winit
+  /// close model for deferred requests (title-bar ✕, back gesture) — they
+  /// arrive as `WindowEvent::CloseRequested` and the embedder decides what
+  /// happens next. Handle `CloseRequested` by calling
+  /// [`crate::platform::ohos::WindowExtOpenHarmony::close`] (non-zero windows)
+  /// or exiting the event loop (the id-0 main window is system-managed; the
+  /// bridge rejects destroying it). Ignoring a deferred request leaves the
+  /// window open. A stage teardown (dock/shortcut terminate) is not vetoable:
+  /// `WindowDestroy` delivers `CloseRequested` followed immediately by
+  /// `Destroyed`.
   static WINDOW_CLOSE_SUBSCRIPTIONS: std::cell::RefCell<
     std::collections::HashMap<i64, openharmony_ability_plugin_window::WindowCloseSubscription>,
   > = std::cell::RefCell::new(std::collections::HashMap::new());
@@ -229,8 +245,8 @@ pub(crate) static WINDOW_MIRRORS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mu
 /// (including the idempotent already-gone ack). The `run_loop` dispatch drains
 /// the queue and synthesizes `Event::WindowEvent::Destroyed`, giving the
 /// embedding runtime a deterministic destruction confirmation even when the
-/// ArkTS notifyWindowClose loopback (channel (b)) cannot fire -- e.g. a window
-/// already destroyed on the ArkTS side has no fresh `aboutToDisappear`.
+/// ArkTS `WindowDestroy` event loopback (channel (b)) cannot fire -- e.g. a
+/// window already destroyed on the ArkTS side has nothing left to report.
 /// Belt-and-suspenders next to (b): the downstream executor is idempotent, so
 /// a double confirmation is absorbed. Enqueue happens on the bridge executor
 /// thread; the drain runs on the main thread -- hence the mutex.
@@ -378,10 +394,11 @@ pub(crate) fn set_mirror_focused(window_id: i64, focused: bool) {
 }
 
 /// #180(a) (design D7): reads the per-window focused bit through
-/// [`WINDOW_MIRRORS`] -- the drain's paired-blur synthesis gates on it
-/// ("P 仍标记 focused=true" per the focus-state spec) so a holder whose bit
-/// was already cleared by a real stage blur is not double-blurred. An unknown
-/// or dropped mirror reads `false` (nothing to pair-clear).
+/// [`WINDOW_MIRRORS`] -- used by `handle_pending_window_focus`'s paired-blur
+/// synthesis and loss edge, `handle_lost_focus` (holder/own-window blur
+/// gates), and `forget_destroyed_focus`, so a holder whose bit was already
+/// cleared by a real stage blur is not double-blurred. An unknown or dropped
+/// mirror reads `false` (nothing to pair-clear).
 pub(crate) fn mirror_focused_bit(window_id: i64) -> bool {
   WINDOW_MIRRORS
     .lock()
@@ -389,6 +406,19 @@ pub(crate) fn mirror_focused_bit(window_id: i64) -> bool {
     .get(&window_id)
     .and_then(|weak| weak.upgrade())
     .is_some_and(|mirror| mirror.focused.load(Ordering::Acquire))
+}
+
+/// Reads the window kind of a live mirror, or `None` when the mirror is
+/// unknown or already dropped. `handle_lost_focus`'s tracking-holder release
+/// uses it to keep independent UIAbility holders across another instance's
+/// stage loss while still releasing SubWindow holders (and missing mirrors).
+pub(crate) fn mirror_window_kind(window_id: i64) -> Option<OHOSWindowKind> {
+  WINDOW_MIRRORS
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .get(&window_id)
+    .and_then(|weak| weak.upgrade())
+    .map(|mirror| mirror.kind)
 }
 
 /// #184 lazy bridge-client cache policy (shared seam for `bridge_client` and
@@ -479,11 +509,7 @@ fn drain_ready_pending_window_ops_with(is_ready: impl Fn(i64) -> bool) {
     let mut map = PENDING_WINDOW_OPS
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let ids: Vec<i64> = map
-      .keys()
-      .filter(|id| is_ready(**id))
-      .copied()
-      .collect();
+    let ids: Vec<i64> = map.keys().filter(|id| is_ready(**id)).copied().collect();
     ids
       .into_iter()
       .filter_map(|id| map.remove(&id).map(|ops| (id, ops)))
@@ -662,9 +688,9 @@ pub(crate) struct Window {
   bridge_refetch_warned: AtomicBool,
   /// Background runtime handle for spawning async bridge calls.
   runtime: BridgeExecutor,
-  /// Shared state mirror (see [`WindowStateMirror`]): the event loop drain
-  /// applies system truth to it through [`WINDOW_MIRRORS`] without owning
-  /// this window.
+  /// Shared state mirror (see [`WindowStateMirror`]): the event loop's
+  /// `MainEvent::WindowStatusChanged` arm applies system truth to it through
+  /// [`WINDOW_MIRRORS`] without owning this window.
   mirror: Arc<WindowStateMirror>,
   /// Phase 2: window decoration state (title bar visibility).
   /// AtomicBool supports runtime toggle from arbitrary threads.
@@ -677,7 +703,7 @@ pub(crate) struct Window {
   //     backfills system truth (the facade has no sync query; mirror + backfill is
   //     the only viable read source for sync is_*).
   //   - visible/fullscreen: local mirror, backfilled by windowStatusChange events
-  //     (apply_window_status, tao run_loop drain route). set_* writes intent, events write truth.
+  //     (apply_window_status, via the MainEvent::WindowStatusChanged arm). set_* writes intent, events write truth.
   //   - decorations/decoration_flags: app-owned local mirror, no system state to
   //     backfill (records app intent only; related to issue 4 semantic mismatch,
   //     out of scope for this fix).
@@ -1046,27 +1072,23 @@ impl Window {
           return Err(os_error!(OsError));
         };
         let scale = el.app.scale() as f64;
-        let (width, height) = window_attrs
-          .inner_size
-          .map(|s| {
-            let p = s.to_physical::<i32>(scale);
-            (p.width, p.height)
-          })
-          .unwrap_or((800, 600));
-        let (x, y) = window_attrs
-          .position
-          .map(|p| {
-            let phys = p.to_physical::<i32>(scale);
-            (phys.x, phys.y)
-          })
-          .unwrap_or((100, 100));
+        let (width, height) = match window_attrs.inner_size {
+          Some(size) => {
+            let p = size.to_physical::<i32>(scale);
+            (Some(p.width), Some(p.height))
+          }
+          None => (None, None),
+        };
+        let (x, y) = match window_attrs.position {
+          Some(position) => {
+            let phys = position.to_physical::<i32>(scale);
+            (Some(phys.x), Some(phys.y))
+          }
+          None => (None, None),
+        };
         let params = WindowCreateParams {
           name: label.clone(),
           native_module_name: Some(native_module_name),
-          width,
-          height,
-          x,
-          y,
           decorations: window_attrs.decorations,
           independent: true,
           transparent: window_attrs.transparent,
@@ -1074,6 +1096,15 @@ impl Window {
             window_attrs.transparent,
             window_attrs.background_color,
           ),
+          // Unspecified size/position axes stay unset on the wire so the
+          // system default applies instead of the 800x600 / 100x100 numeric
+          // fallback in WindowCreateParams.
+          geometry: Some(WindowGeometry {
+            width,
+            height,
+            x,
+            y,
+          }),
           ..Default::default()
         };
         match el.app.create_os_window(params) {
@@ -1099,36 +1130,38 @@ impl Window {
         .clone()
         .unwrap_or_else(|| window_attrs.title.clone());
       // Honor the builder's inner_size/position (logical px → physical) so a
-      // A SubWindow WebviewWindow sized via `.inner_size()/.position()` actually
-      // applies. Without this, createOSWindow falls back to the 800×600 default
-      // and ignores the requested geometry entirely.
+      // SubWindow WebviewWindow sized via `.inner_size()/.position()` actually
+      // applies. Unspecified axes stay unset on the wire so the system default
+      // applies instead of the 800x600 / 100x100 numeric fallback.
       let scale = el.app.scale() as f64;
-      let (width, height) = window_attrs
-        .inner_size
-        .map(|s| {
-          let p = s.to_physical::<i32>(scale);
-          (p.width, p.height)
-        })
-        .unwrap_or((800, 600));
-      let (x, y) = window_attrs
-        .position
-        .map(|p| {
-          let phys = p.to_physical::<i32>(scale);
-          (phys.x, phys.y)
-        })
-        .unwrap_or((100, 100));
+      let (width, height) = match window_attrs.inner_size {
+        Some(size) => {
+          let p = size.to_physical::<i32>(scale);
+          (Some(p.width), Some(p.height))
+        }
+        None => (None, None),
+      };
+      let (x, y) = match window_attrs.position {
+        Some(position) => {
+          let phys = position.to_physical::<i32>(scale);
+          (Some(phys.x), Some(phys.y))
+        }
+        None => (None, None),
+      };
       let params = WindowCreateParams {
         name: label.clone(),
-        width,
-        height,
-        x,
-        y,
         decorations: window_attrs.decorations,
         transparent: window_attrs.transparent,
         background_color: rgba_to_ohos_color(
           window_attrs.transparent,
           window_attrs.background_color,
         ),
+        geometry: Some(WindowGeometry {
+          width,
+          height,
+          x,
+          y,
+        }),
         // #145 added display_id / focus / independent / window_type / show /
         // modal / native_module_name; a SubWindow keeps all their defaults
         // (independent: false routes through the Float sub-window path).
@@ -1174,11 +1207,16 @@ impl Window {
     };
     let runtime = el.bridge_executor.clone();
 
-    // #173: seed the mirror's per-window focused bit from the app-level
-    // HAS_FOCUS snapshot at registration time -- the focus arms only write on
-    // transitions, so without the seed the bit would stay false for a window
-    // created while the app already had focus.
-    let mirror = Arc::new(WindowStateMirror::new(HAS_FOCUS.load(Ordering::Relaxed)));
+    // #173: seed the mirror's per-window focused bit at registration time --
+    // the focus arms only write on transitions, so without the seed the bit
+    // would stay false for a window created while it already held focus. Only
+    // the window named by the focus snapshot (or the primary window while the
+    // snapshot is empty) starts focused; a sub-window created while another
+    // window holds focus must not inherit the app-level HAS_FOCUS bit.
+    let mirror = Arc::new(WindowStateMirror::new(
+      kind,
+      window_seeds_focused(window_id.unwrap_or(0)),
+    ));
     // Seed the size-constraint cache from the builder (previously the builder
     // values were ignored — the four slots stayed 0 until a runtime
     // set_min/max_inner_size call): logical → physical via the real scale.
@@ -1205,12 +1243,12 @@ impl Window {
       title: std::sync::Mutex::new(None),
     };
 
-    // Register the state mirror so the event loop drain can apply
-    // windowStatusChange backfill to this window without owning it.
+    // Register the state mirror so the event loop's WindowStatusChanged arm
+    // can apply system status backfill to this window without owning it.
     if let Some(id) = window_id {
       WINDOW_MIRRORS
         .lock()
-        .expect("WINDOW_MIRRORS poisoned")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(id, Arc::downgrade(&mirror));
     }
 
@@ -1223,10 +1261,11 @@ impl Window {
     // scene session immediately (see WINDOW_CLOSE_SUBSCRIPTIONS).
     if let Some(id) = window_id {
       let app = el.app.clone();
-      let subscription = openharmony_ability_plugin_window::on_window_close_requested(id, move || {
-        app.dispatch_window_close_requested(id);
-        true
-      });
+      let subscription =
+        openharmony_ability_plugin_window::on_window_close_requested(id, move || {
+          app.dispatch_window_close_requested(id);
+          true
+        });
       WINDOW_CLOSE_SUBSCRIPTIONS.with(|subscriptions| {
         subscriptions.borrow_mut().insert(id, subscription);
       });
@@ -2021,7 +2060,7 @@ impl Window {
   /// synthesizes `Event::WindowEvent::Destroyed` (design D2 channel (a)) --
   /// the deterministic confirmation for the embedding runtime's
   /// confirmation-driven accounting, covering the paths where the ArkTS
-  /// notifyWindowClose loopback cannot fire. A failed resolve stays silent on
+  /// `WindowDestroy` event loopback cannot fire. A failed resolve stays silent on
   /// the event lane (design D3: failure = no event, the caller keeps its
   /// accounting) but is ACCOUNTED: issue Eulogizethesun/tauri#255 -- the id
   /// goes into [`DESTROY_FAILURES`] (the failure twin of the confirmation
@@ -3003,15 +3042,15 @@ impl Drop for Window {
   /// Eulogizethesun/tauri#97 removed the whole estimation chain.)
   fn drop(&mut self) {
     if let Some(window_id) = self.window_id {
-      WINDOW_MIRRORS
-        .lock()
-        .expect("WINDOW_MIRRORS poisoned")
-        .remove(&window_id);
       // Same poisoning policy as the ContentRectChange arm (issue
       // Eulogizethesun/tauri#135): recover the map rather than skipping the
       // remove — a skipped remove would leave a stale entry (harmless while
       // window ids are monotonically allocated and never reused, but the
       // consistency costs nothing).
+      WINDOW_MIRRORS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&window_id);
       LAST_DISPATCHED_RECTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3521,7 +3560,7 @@ mod tests {
     test_register_pending_float(HIDING_ID);
     assert!(!test_is_window_ready(HIDING_ID));
 
-    let mirror = Arc::new(WindowStateMirror::new(true));
+    let mirror = Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true));
     let window = Window {
       app: OpenHarmonyApp::new(),
       window_id: Some(HIDING_ID),
@@ -3584,7 +3623,7 @@ mod tests {
     test_register_pending_float(HIDING_ID);
     assert!(!test_is_window_ready(HIDING_ID));
 
-    let mirror = Arc::new(WindowStateMirror::new(true));
+    let mirror = Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true));
     let window = Window {
       app: OpenHarmonyApp::new(),
       window_id: Some(HIDING_ID),
@@ -3640,7 +3679,7 @@ mod tests {
     test_register_pending_float(SHOWING_ID);
     assert!(!test_is_window_ready(SHOWING_ID));
 
-    let mirror = Arc::new(WindowStateMirror::new(true));
+    let mirror = Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true));
     mirror.visible.store(false, Ordering::Release);
     let window = Window {
       app: OpenHarmonyApp::new(),
@@ -3718,7 +3757,7 @@ mod tests {
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
       runtime: BridgeExecutor::new(),
-      mirror: Arc::new(WindowStateMirror::new(true)),
+      mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true)),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
@@ -3804,7 +3843,7 @@ mod tests {
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
       runtime: BridgeExecutor::new(),
-      mirror: Arc::new(WindowStateMirror::new(true)),
+      mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true)),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
@@ -3879,7 +3918,7 @@ mod tests {
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
       runtime: BridgeExecutor::new(),
-      mirror: Arc::new(WindowStateMirror::new(true)),
+      mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true)),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
@@ -3933,7 +3972,7 @@ mod tests {
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
       runtime: BridgeExecutor::new(),
-      mirror: Arc::new(WindowStateMirror::new(true)),
+      mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true)),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
@@ -4216,15 +4255,16 @@ mod tests {
   // only records per-window system truth for the event-loop drain.
 
   /// UT for #173: WindowStateMirror::new seeds the focused bit from the
-  /// HAS_FOCUS snapshot taken at mirror registration time.
+  /// caller-supplied flag; Window::new derives that flag from the focus
+  /// snapshot via `window_seeds_focused` (covered in event_loop tests).
   #[test]
   fn ut_window_state_mirror_seeds_focused_bit() {
     assert!(
-      WindowStateMirror::new(true).focused.load(Ordering::SeqCst),
+      WindowStateMirror::new(OHOSWindowKind::SubWindow, true).focused.load(Ordering::SeqCst),
       "new(true) must seed focused"
     );
     assert!(
-      !WindowStateMirror::new(false).focused.load(Ordering::SeqCst),
+      !WindowStateMirror::new(OHOSWindowKind::SubWindow, false).focused.load(Ordering::SeqCst),
       "new(false) must seed unfocused"
     );
   }
@@ -4240,7 +4280,7 @@ mod tests {
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner());
     const SENTINEL: i64 = i64::MAX - 3;
-    let mirror = Arc::new(WindowStateMirror::new(false));
+    let mirror = Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, false));
     WINDOW_MIRRORS
       .lock()
       .expect("WINDOW_MIRRORS poisoned")
