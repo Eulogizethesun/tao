@@ -354,10 +354,9 @@ impl WindowBuilder {
   /// - **OpenHarmony:** For windows created as additional UIAbilities the
   ///   requested size travels through `WindowCreateParams` (independent
   ///   `NativeWindowAbility` creation) and must be positive - a zero or
-  ///   negative value is rejected by the ArkTS creation chain. Because
-  ///   creation is asynchronous, that rejection happens after the creation
-  ///   call has already returned: it surfaces as a log line, not as an `Err`
-  ///   from the builder.
+  ///   negative value fails `WindowCreateParams` validation synchronously
+  ///   inside `create_os_window`, so it surfaces as an `Err` from the builder
+  ///   instead of being sent to the ArkTS creation chain.
   ///
   /// [`Window::set_inner_size`]: crate::window::Window::set_inner_size
   #[inline]

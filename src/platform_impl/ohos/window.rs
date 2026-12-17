@@ -2,10 +2,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
-use openharmony_ability::window::{
-  set_cursor_grab, set_window_privacy_mode, WindowCreateParams, WindowGeometry,
+use openharmony_ability::window::{set_cursor_grab, set_window_privacy_mode, WindowCreateParams};
+use openharmony_ability::{
+  Configuration, OpenHarmonyApp, Rect, Size as AbilitySize, WindowPosition,
 };
-use openharmony_ability::{Configuration, OpenHarmonyApp, Rect};
 use openharmony_ability_plugin_window::WindowExt;
 
 use crate::dpi::{PhysicalPosition, PhysicalSize, PixelUnit, Position, Size};
@@ -46,6 +46,29 @@ impl From<u64> for WindowId {
   fn from(id: u64) -> Self {
     WindowId(id as i64)
   }
+}
+
+/// Converts builder-level create geometry (logical px unless already physical)
+/// into the ability's `WindowCreateParams` fields. Unspecified axes stay
+/// `None` so the system chooses size/position; a negative position is a
+/// legitimate coordinate and is preserved.
+fn window_create_geometry(
+  size: Option<Size>,
+  position: Option<Position>,
+  scale: f64,
+) -> (Option<AbilitySize>, Option<WindowPosition>) {
+  let size = size.map(|size| {
+    let p = size.to_physical::<i32>(scale);
+    AbilitySize {
+      width: p.width,
+      height: p.height,
+    }
+  });
+  let position = position.map(|position| {
+    let p = position.to_physical::<i32>(scale);
+    WindowPosition { x: p.x, y: p.y }
+  });
+  (size, position)
 }
 
 /// OHOS window kind: determines whether this window lives in a UIAbility
@@ -1071,21 +1094,11 @@ impl Window {
           );
           return Err(os_error!(OsError));
         };
-        let scale = el.app.scale() as f64;
-        let (width, height) = match window_attrs.inner_size {
-          Some(size) => {
-            let p = size.to_physical::<i32>(scale);
-            (Some(p.width), Some(p.height))
-          }
-          None => (None, None),
-        };
-        let (x, y) = match window_attrs.position {
-          Some(position) => {
-            let phys = position.to_physical::<i32>(scale);
-            (Some(phys.x), Some(phys.y))
-          }
-          None => (None, None),
-        };
+        let (size, position) = window_create_geometry(
+          window_attrs.inner_size,
+          window_attrs.position,
+          el.app.scale() as f64,
+        );
         let params = WindowCreateParams {
           name: label.clone(),
           native_module_name: Some(native_module_name),
@@ -1096,15 +1109,9 @@ impl Window {
             window_attrs.transparent,
             window_attrs.background_color,
           ),
-          // Unspecified size/position axes stay unset on the wire so the
-          // system default applies instead of the 800x600 / 100x100 numeric
-          // fallback in WindowCreateParams.
-          geometry: Some(WindowGeometry {
-            width,
-            height,
-            x,
-            y,
-          }),
+          // Unspecified size/position stay None so the system chooses them.
+          size,
+          position,
           ..Default::default()
         };
         match el.app.create_os_window(params) {
@@ -1131,23 +1138,12 @@ impl Window {
         .unwrap_or_else(|| window_attrs.title.clone());
       // Honor the builder's inner_size/position (logical px → physical) so a
       // SubWindow WebviewWindow sized via `.inner_size()/.position()` actually
-      // applies. Unspecified axes stay unset on the wire so the system default
-      // applies instead of the 800x600 / 100x100 numeric fallback.
-      let scale = el.app.scale() as f64;
-      let (width, height) = match window_attrs.inner_size {
-        Some(size) => {
-          let p = size.to_physical::<i32>(scale);
-          (Some(p.width), Some(p.height))
-        }
-        None => (None, None),
-      };
-      let (x, y) = match window_attrs.position {
-        Some(position) => {
-          let phys = position.to_physical::<i32>(scale);
-          (Some(phys.x), Some(phys.y))
-        }
-        None => (None, None),
-      };
+      // applies. Unspecified axes stay None so the system chooses them.
+      let (size, position) = window_create_geometry(
+        window_attrs.inner_size,
+        window_attrs.position,
+        el.app.scale() as f64,
+      );
       let params = WindowCreateParams {
         name: label.clone(),
         decorations: window_attrs.decorations,
@@ -1156,12 +1152,8 @@ impl Window {
           window_attrs.transparent,
           window_attrs.background_color,
         ),
-        geometry: Some(WindowGeometry {
-          width,
-          height,
-          x,
-          y,
-        }),
+        size,
+        position,
         // #145 added display_id / focus / independent / window_type / show /
         // modal / native_module_name; a SubWindow keeps all their defaults
         // (independent: false routes through the Float sub-window path).
@@ -3056,12 +3048,15 @@ impl Drop for Window {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(&window_id);
       // Issue 7: discard ops still queued against this window (its creation
-      // handshake never completed before the handle went away) and remove the
-      // pending-registry entry so a late settle notify no-ops instead of
-      // waking a dead id. Both are idempotent no-ops for unknown ids (the primary window's
-      // id 0 was never registered as pending).
+      // handshake never completed before the handle went away) and detach its
+      // creation waker. The pending entry stays until creation settles (or the
+      // bridge session resets); ArkTS receiving the request only clears
+      // `intake_pending`, so a late settle still sees the request and an
+      // immediate close waits for it. Both calls are idempotent no-ops for
+      // unknown ids (the primary window's id 0 was never registered as
+      // pending).
       drop_pending_window_ops(window_id);
-      self.app.unregister_window_pending(window_id);
+      self.app.clear_window_waker(window_id);
       // Best-effort native close-handler removal (see
       // WINDOW_CLOSE_SUBSCRIPTIONS). An off-thread drop leaves the entry
       // behind, which is unreachable: window ids are monotonic and never
@@ -4353,5 +4348,54 @@ mod destroy_failure_tests {
     // Serialized against the enqueue test, so this observes either the
     // cold-start empty queue or the post-drain empty queue.
     assert!(drain_destroy_failures().is_empty());
+  }
+}
+
+#[cfg(test)]
+mod create_geometry_tests {
+  use super::*;
+
+  #[test]
+  fn size_only_keeps_position_none() {
+    let (size, position) = window_create_geometry(
+      Some(Size::Logical(crate::dpi::LogicalSize::new(320.0, 200.0))),
+      None,
+      2.0,
+    );
+    let size = size.expect("size should be present");
+    assert_eq!((size.width, size.height), (640, 400));
+    assert_eq!(position, None);
+  }
+
+  #[test]
+  fn position_only_keeps_size_none_and_preserves_negative_coordinates() {
+    let (size, position) = window_create_geometry(
+      None,
+      Some(Position::Logical(crate::dpi::LogicalPosition::new(
+        -10.0, 30.0,
+      ))),
+      2.0,
+    );
+    assert!(size.is_none());
+    assert_eq!(position, Some(WindowPosition { x: -20, y: 60 }));
+  }
+
+  #[test]
+  fn unspecified_geometry_stays_none() {
+    let (size, position) = window_create_geometry(None, None, 1.9);
+    assert!(size.is_none());
+    assert!(position.is_none());
+  }
+
+  #[test]
+  fn physical_geometry_is_not_rescaled() {
+    let (size, position) = window_create_geometry(
+      Some(Size::Physical(PhysicalSize::new(300, 150))),
+      Some(Position::Physical(PhysicalPosition::new(-5, 7))),
+      2.0,
+    );
+    let size = size.expect("size should be present");
+    assert_eq!((size.width, size.height), (300, 150));
+    assert_eq!(position, Some(WindowPosition { x: -5, y: 7 }));
   }
 }
