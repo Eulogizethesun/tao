@@ -266,10 +266,11 @@ pub struct WindowAttributes {
   ///
   /// **Android / iOS:** Unsupported.
   ///
-  /// - **OHOS:** Creation-time `focused` is ignored. OpenHarmony has no
-  ///   "create unfocused but still focusable" expression, so the window keeps
-  ///   its system-default focusability (keyboard events and input-method
-  ///   binding work). To make the window persistently unfocusable, call
+  /// - **OHOS:** Creation-time `focused` is ignored: tao does not forward it
+  ///   to the platform even though openharmony-ability supports a creation
+  ///   focus option, so the window keeps its system-default focusability
+  ///   (keyboard events and input-method binding work). To make the window
+  ///   persistently unfocusable, call
   ///   [`Window::set_focusable`] with `false` after creation. Note that
   ///   [`Window::set_focus`] cannot transfer a sub-window's input focus (it
   ///   only raises the window).

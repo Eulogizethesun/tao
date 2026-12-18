@@ -221,13 +221,22 @@ std::thread_local! {
   /// guard, so the registry cannot live in a cross-thread static).
   ///
   /// Each handler defers the system's close decision to the Rust event loop:
-  /// it dispatches `Event::WindowCloseRequested` and answers "deferred". The
+  /// it dispatches `Event::WindowCloseRequested` and returns `true`
+  /// ("intercepted"), so the ability does not destroy the window itself. The
   /// runtime's own close workflow (`CloseRequested` veto, `ExitRequested`
   /// confirm gate) then decides whether the window is destroyed or the app
   /// exits. Without a registered handler the ability answers "not
   /// intercepted" and the system destroys the scene session directly,
   /// bypassing the app (the title-bar ✕ path regressed that way when
   /// `windowWillClose` interception was introduced on API 15).
+  ///
+  /// Terminate path ordering: `NativeAbility.onPrepareToTerminateAsync` first
+  /// runs the lifecycle `onPrepareToTerminate` probes (Rust receives the
+  /// cancellable `Event::PrepareToTerminate`); only when no probe prevents the
+  /// exit does it call `requestWindowClose`, which consults this interceptor
+  /// chain. So a probe veto stops the close before `CloseRequested` is ever
+  /// dispatched, and an accepted probe hands off to the deferred
+  /// `CloseRequested` flow below.
   ///
   /// Populated by `Window::new`, best-effort removed on `Drop`. A removal
   /// that happens off the creating thread leaves its entry behind, which is
@@ -518,8 +527,17 @@ static PENDING_WINDOW_OPS: std::sync::LazyLock<
 /// Note on ordering: replayed ops and fast-path ops dispatched after the
 /// handshake race on the bridge executor with no FIFO guarantee — same
 /// pre-existing limitation as the UIAbility queue (wry pending_ops parity).
-pub(crate) fn drain_ready_pending_window_ops(app: &OpenHarmonyApp) {
+/// Returns the window ids whose creation handshake explicitly settled with a
+/// failure (`registered = false`) since the previous drain. Their queued ops
+/// are discarded (never replayed against a window that does not exist) and the
+/// caller dispatches the failure cleanup to the embedding runtime.
+pub(crate) fn drain_ready_pending_window_ops(app: &OpenHarmonyApp) -> Vec<i64> {
+  let failed = app.take_failed_window_ids();
+  for id in &failed {
+    drop_pending_window_ops(*id);
+  }
   drain_ready_pending_window_ops_with(|id| app.is_window_ready(id));
+  failed
 }
 
 fn drain_ready_pending_window_ops_with(is_ready: impl Fn(i64) -> bool) {
@@ -567,25 +585,44 @@ pub(crate) fn drop_pending_window_ops(window_id: i64) {
     // instead of silent. The reason is deliberately generic: this runs on
     // both the handle-drop leg and the spawn-rollback Err leg.
     log::info!(
-      "[tao-ohos] dropped {} queued window op(s) for window {} (handle dropped or spawn rolled back)",
+      "[tao-ohos] dropped {} queued window op(s) for window {} (handle dropped, spawn rolled back, or creation failed)",
       ops.len(),
       window_id
     );
   }
 }
 
-/// #168 (design D1): the enqueue/dispatch body of [`Window::dispatch_or_queue`],
-/// extracted as a free function so the creation-attr seeding path and the UTs
-/// exercise the exact production mechanic: ready -> run inline (no queue
-/// entry), not-ready -> hold in [`PENDING_WINDOW_OPS`] until
-/// [`drain_ready_pending_window_ops`] replays it. A `Window` cannot be
-/// constructed outside a bridge session, so the UT drives this entry point
-/// directly with sentinel ids (same discipline as the O10-6 queue test).
+/// Test-only convenience wrapper around [`dispatch_or_queue_op_with_failure`]
+/// for windows that can never fail creation. The production seeding path and
+/// [`Window::dispatch_or_queue`] call the failure-aware form directly.
+#[cfg(test)]
 pub(crate) fn dispatch_or_queue_op(
   window_id: i64,
   is_ready: impl Fn(i64) -> bool,
   op: PendingWindowOp,
 ) {
+  dispatch_or_queue_op_with_failure(window_id, is_ready, |_| false, op);
+}
+
+/// Failure-aware body of the enqueue/dispatch path: ready -> run inline (no
+/// queue entry), not-ready -> hold in [`PENDING_WINDOW_OPS`] until
+/// [`drain_ready_pending_window_ops`] replays it, and a window whose creation
+/// handshake settled with `registered = false` is never ready and never
+/// replays; ops targeting it are dropped with a warning instead of waiting in
+/// [`PENDING_WINDOW_OPS`] forever.
+pub(crate) fn dispatch_or_queue_op_with_failure(
+  window_id: i64,
+  is_ready: impl Fn(i64) -> bool,
+  is_failed: impl Fn(i64) -> bool,
+  op: PendingWindowOp,
+) {
+  if is_failed(window_id) {
+    log::warn!(
+      "[tao-ohos] window {} creation failed: window op dropped",
+      window_id
+    );
+    return;
+  }
   if is_ready(window_id) {
     op();
     return;
@@ -609,12 +646,21 @@ pub(crate) fn dispatch_or_queue_op(
   let first_queued = entry.is_empty();
   entry.push(op);
   let queued_len = entry.len();
-  let replay = if is_ready(window_id) {
+  let failed_now = is_failed(window_id);
+  let replay = if failed_now || is_ready(window_id) {
     map.remove(&window_id).unwrap_or_default()
   } else {
     Vec::new()
   };
   drop(map);
+  if failed_now {
+    log::warn!(
+      "[tao-ohos] window {} creation failed: dropped {} queued window op(s)",
+      window_id,
+      replay.len()
+    );
+    return;
+  }
   if first_queued {
     log::warn!(
       "[tao-ohos] window {} not ready (creation handshake pending): {} window op(s) queued",
@@ -657,6 +703,7 @@ fn enqueue_deferred_window_op<C, F, Fut>(
   resolve: impl Fn() -> Option<C> + Send + 'static,
   runtime: &BridgeExecutor,
   is_ready: impl Fn(i64) -> bool,
+  is_failed: impl Fn(i64) -> bool,
   window_id: i64,
   op: &str,
   make_future: F,
@@ -666,9 +713,10 @@ fn enqueue_deferred_window_op<C, F, Fut>(
 {
   let runtime = runtime.clone();
   let op = op.to_string();
-  dispatch_or_queue_op(
+  dispatch_or_queue_op_with_failure(
     window_id,
     is_ready,
+    is_failed,
     Box::new(move || match resolve() {
       Some(client) => runtime.spawn(make_future(client)),
       None => log::warn!(
@@ -1046,9 +1094,11 @@ impl Window {
         // Subsequent UIAbility window: an independent `NativeWindowAbility`
         // instance created through `create_os_window(independent: true)`.
         // Window::new does NOT wait for creation (D7): create_os_window
-        // opens the pending entry and returns its pre-allocated id
-        // immediately; wry queues webview ops for this id until ArkTS
-        // settles creation through `onFloatWindowRegistered`.
+        // opens the pending entry in the ability's `WindowCreationRegistry`
+        // and returns its pre-allocated id immediately; wry queues webview
+        // ops for this id until ArkTS `ProcessInitializer.settleWindowCreation`
+        // reports completion through `onFloatWindowRegistered` (Rust NAPI
+        // `float_window_registered` -> `WindowCreationRegistry::settle`).
         let label = pl_attrs
           .label
           .clone()
@@ -1085,9 +1135,12 @@ impl Window {
         // and uses `native_module_name` to resolve the module whose .so was
         // loaded; the instance reuses the process initializer and runs no
         // plugin lifecycle of its own. The pre-allocated id comes from
-        // `create_os_window` (PENDING_FLOAT_WINDOWS); the waker below replays
-        // any ops queued against the id until ArkTS settles creation through
-        // `onFloatWindowRegistered`.
+        // `create_os_window` (the ability's `WindowCreationRegistry` pending
+        // entry); the waker below replays any ops queued against the id until
+        // ArkTS `settleWindowCreation` reports completion through
+        // `onFloatWindowRegistered` (`WindowCreationRegistry::settle`). A
+        // failure settlement (`registered = false`) marks the id failed; the
+        // event loop drops its queued ops and dispatches the failure cleanup.
         let Some(native_module_name) = el.app.module_name() else {
           log::error!(
             "[tao-ohos] spawning an independent UIAbility window requires the app module name (OpenHarmonyApp::module_name() is None)"
@@ -1164,11 +1217,12 @@ impl Window {
           // Sub-window creation race (issue-7 addendum): create_os_window opened a pending
           // registry entry for this id (capability handshake permitting) before
           // dispatching the TSFN; attach the event-loop waker NOW so the settle
-          // notify (notify_float_window_registered) wakes the loop and replays
-          // any ops queued against the pre-registration window. If the ArkTS
-          // chain already settled (synchronous pre-throw reject), the entry is
-          // gone and set_window_waker wakes anyway — the drain pass then
-          // finds this id ready and replays (review V2).
+          // waker (`WindowCreationRegistry::settle`, reached from ArkTS
+          // `onFloatWindowRegistered` / failure settlement) wakes the loop and
+          // replays any ops queued against the pre-registration window. If the
+          // ArkTS chain already settled (synchronous pre-throw reject), the
+          // entry is gone and set_window_waker wakes anyway — the drain pass
+          // then finds this id ready (or failed) and replays or drops (review V2).
           el.app.set_window_waker(id, el.app.create_waker());
           Some(id)
         }
@@ -1244,13 +1298,14 @@ impl Window {
         .insert(id, Arc::downgrade(&mirror));
     }
 
-    // Defer system close requests (title-bar ✕, back gesture, dock/shortcut
-    // terminate) to the Rust event loop. The ArkTS `windowWillClose` path asks
-    // the native side first; the handler below dispatches the standard
-    // `WindowCloseRequested` event and answers "defer", so the runtime's close
-    // workflow (CloseRequested veto / ExitRequested confirm gate) owns the
-    // decision. Returning without a handler would let the system destroy the
-    // scene session immediately (see WINDOW_CLOSE_SUBSCRIPTIONS).
+    // Register the native close request interceptor. ArkTS consults it from
+    // `windowWillClose` (API 15+) and from `onPrepareToTerminate` (after the
+    // lifecycle PrepareToTerminate probes accepted the exit); the handler
+    // dispatches the standard `WindowCloseRequested` event and returns true
+    // ("intercepted"), so the runtime's close workflow (CloseRequested veto /
+    // ExitRequested confirm gate) owns the decision. Returning without a
+    // handler would let the system destroy the scene session immediately (see
+    // WINDOW_CLOSE_SUBSCRIPTIONS).
     if let Some(id) = window_id {
       let app = el.app.clone();
       let subscription =
@@ -1402,7 +1457,12 @@ impl Window {
     let Some(window_id) = self.window_id else {
       return;
     };
-    dispatch_or_queue_op(window_id, |id| self.app.is_window_ready(id), op);
+    dispatch_or_queue_op_with_failure(
+      window_id,
+      |id| self.app.is_window_ready(id),
+      |id| self.app.is_window_failed(id),
+      op,
+    );
   }
 
   /// Future convenience over [`Self::dispatch_or_queue`]: the future is
@@ -1436,6 +1496,7 @@ impl Window {
       move || app.window().ok(),
       &self.runtime,
       |id| self.app.is_window_ready(id),
+      |id| self.app.is_window_failed(id),
       window_id,
       op,
       make_future,
@@ -1566,11 +1627,13 @@ impl Window {
     } else if plan.maximized {
       self.set_maximized(true);
     }
-    // focused: upstream never calls set_focus() from the attribute, and the
-    // OHOS backend does not consume the creation-time focus intent either --
-    // the window keeps its system-default focusability (keyboard events and
-    // IME binding intact). Persistent unfocusability is the explicit runtime
-    // `set_focusable(false)` API's business, not a creation attr. The
+    // focused: upstream never calls set_focus() from the attribute, and tao
+    // does not forward the creation-time focus intent (`WindowCreateParams`
+    // and `SubWindowOptions` carry a `focus` field in openharmony-ability,
+    // but this backend leaves it unset) -- the window keeps its
+    // system-default focusability (keyboard events and IME binding intact).
+    // Persistent unfocusability is the explicit runtime `set_focusable(false)`
+    // API's business, not a creation attr. The
     // attribute default is `true`, so only an explicit `false` reaches here
     // (builder `focused(false)` and the tauri config `focus: false` forwarded
     // by runtime-wry); emit a single searchable info line, exactly once per
@@ -1581,7 +1644,7 @@ impl Window {
       // already-created window (both creation branches resolve an id first).
       if let Some(window_id) = self.window_id {
         log::info!(
-          "[tao-ohos] creation attrs focused(false) is ignored for window {}: OpenHarmony has no create-unfocused-but-focusable expression, so the window stays focusable (keyboard events and IME work); call set_focusable(false) after creation if you need a persistently unfocusable window",
+          "[tao-ohos] creation attrs focused(false) is ignored for window {}: tao does not forward creation-time focus (the window stays focusable; keyboard events and IME work); call set_focusable(false) after creation if you need a persistently unfocusable window",
           window_id
         );
       }
@@ -1603,19 +1666,21 @@ impl Window {
   /// snapshot (the same algorithm as `resize-inner`: chrome = windowRect −
   /// drawableRect per axis). The raw "set-limits" action is outer-frame only.
   /// Non-zero slots only (0 = no limit stays 0); sub-windows are
-  /// decorEnabled:false so their chrome is 0 by construction; when a
-  /// UIAbility-kind window's snapshot (the id-0 main window's) is unreadable
-  /// (e.g. the builder-time dispatch racing content load) the ArkTS side
-  /// degrades to uncompensated inner-sized limits with a WARN instead of
-  /// failing — limits are boundaries, not targets. A decor change after
-  /// dispatch is the caller's business; re-dispatching on decor changes
-  /// remains an open follow-up.
-  /// A spawned UIAbility instance (windowId > 0) instead takes
-  /// set-client-limits' silent chrome-0 arm on the drawable-degenerate path --
-  /// the same uncompensated degrade, and that arm raises no WARN (the
-  /// WARN-degrade arm is main-window-only; the two rect-validation throws
-  /// above it are caught by the handler's catch block, whose WARN fires for
-  /// any window).
+  /// decorEnabled:false so their chrome is 0 by construction. Geometry
+  /// readiness is enforced on the ArkTS side, not degraded: `set-client-limits`
+  /// calls `computeClientGeometry`, which throws when the window-rect /
+  /// drawable-rect pair is invalid, when a Float window's title-bar
+  /// `FrameNode` is not mounted or not measured yet, or when the measured bar
+  /// is not a positive integer (`WindowGeometryMath.ets`,
+  /// `WindowManager.ets` / `WindowRectSampler.ets`). UIAbility windows
+  /// (the id-0 main window and spawned instances, id > 0) report a title-bar
+  /// height of 0 (determined by the window kind, no WARN) and still require
+  /// valid rects. A rejected call surfaces as a bridge error; tao logs the
+  /// WARN below and does NOT retry — the size-constraint cache keeps the
+  /// values, and a later `set_inner_size_constraints` /
+  /// `set_min_inner_size` / `set_max_inner_size` call re-dispatches them.
+  /// A decor change after dispatch is the caller's business; re-dispatching
+  /// on decor changes remains an open follow-up.
   fn apply_window_limits(&self, window_id: i64) {
     let min_w = self.min_inner_width.load(Ordering::Acquire) as i64;
     let min_h = self.min_inner_height.load(Ordering::Acquire) as i64;
@@ -1648,7 +1713,7 @@ impl Window {
         .await
       {
         log::warn!(
-          "[tao-ohos] set_client_limits failed for window {}: {:?}",
+          "[tao-ohos] set_client_limits failed for window {} (limits not applied; geometry may not be ready yet, cached values re-dispatch on the next constraint call): {:?}",
           window_id,
           e
         );
@@ -3116,6 +3181,38 @@ mod tests {
   fn test_dispatch_or_queue_op(window_id: i64, op: PendingWindowOp) {
     dispatch_or_queue_op(window_id, test_is_window_ready, op);
   }
+
+  /// T33-7: an op targeting a window whose creation handshake settled with
+  /// `registered = false` is dropped immediately (never replayed, never
+  /// queued); the failed id is never treated as ready.
+  #[test]
+  fn ut_failed_creation_drops_window_op_without_queueing() {
+    const FAILED_ID: i64 = i64::MAX - 23;
+    let queue = || {
+      PENDING_WINDOW_OPS
+        .lock()
+        .expect("PENDING_WINDOW_OPS poisoned")
+    };
+    drop_pending_window_ops(FAILED_ID);
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let flag = ran.clone();
+    dispatch_or_queue_op_with_failure(
+      FAILED_ID,
+      test_is_window_ready,
+      |id| id == FAILED_ID,
+      Box::new(move || flag.store(true, Ordering::SeqCst)),
+    );
+    assert!(
+      !ran.load(Ordering::SeqCst),
+      "op for a failed window must not run"
+    );
+    assert!(
+      !queue().contains_key(&FAILED_ID),
+      "op for a failed window must not be queued"
+    );
+  }
+
   use super::*;
 
   // Size regression coverage (set → readback exact equality, float decor=0
@@ -4054,6 +4151,7 @@ mod tests {
       },
       &BridgeExecutor::new(),
       test_is_window_ready,
+      |_| false,
       HELD_ID,
       "ut_deferred_seed",
       move |_| async move {
@@ -4101,6 +4199,7 @@ mod tests {
       || None::<DeferredSeedClient>,
       &BridgeExecutor::new(),
       test_is_window_ready,
+      |_| false,
       DEGRADED_ID,
       "ut_deferred_seed_degraded",
       |_| async move {

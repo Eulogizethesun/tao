@@ -424,8 +424,8 @@ fn theme_color_mode(theme: Option<Theme>) -> (u8, i32) {
 /// on the bridge executor. The client correlates the deferred ArkTS
 /// `applicationContext.setColorMode` tick by request id, so late platform
 /// failures roll [`APP_THEME_OVERRIDE`] back to FOLLOW and fire the optional
-/// receipt `false` — the same verdict the old main-thread completion drain
-/// delivered, without needing `Env` on the calling thread.
+/// receipt `false`; a successful tick fires it `true`. No event-loop drain or
+/// arrival-order queue is involved.
 ///
 /// Returns `Err(reason)` only when no bridge client can be created at all
 /// (no active session). With a receipt, that is a synchronous rejection:
@@ -1139,6 +1139,17 @@ impl<T: 'static> EventLoop<T> {
     event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
     window_id: i64,
   ) {
+    // Deduplicate the two focus sources: the main window (id 0) receives a
+    // stage ACTIVE from the UIAbility and a per-window WINDOW_ACTIVE from
+    // `registerFocusTracking`. Whichever edge lands first records the window
+    // as the focused holder with HAS_FOCUS set; a duplicate gain for that
+    // same window from the other source is swallowed (no second
+    // Focused(true)). A gain for a different window still forwards.
+    if LAST_FOCUSED_WINDOW_ID.load(Ordering::Relaxed) == window_id
+      && HAS_FOCUS.load(Ordering::Relaxed)
+    {
+      return;
+    }
     HAS_FOCUS.store(true, Ordering::Relaxed);
     // #173: mirror the per-window focused bit through WINDOW_MIRRORS (miss
     // tolerated -- the window may have dropped between event and write).
@@ -1246,10 +1257,14 @@ impl<T: 'static> EventLoop<T> {
   ///   ([`LAST_FOCUS_FROM_WINDOW_TRACKING`]).
   /// - loss edge (`focused=false`, last==W): the blur write face (only while
   ///   the mirror bit still reports focused) + snapshot ->
-  ///   [`NO_FOCUSED_WINDOW_ID`]. The snapshot clears even when the mirror
-  ///   entry is missing so a missed mirror write cannot leave it stuck.
-  ///   HAS_FOCUS is deliberately NOT touched (see [`Self::apply_blur`] note):
-  ///   only stage events maintain the app-level bit.
+  ///   [`NO_FOCUSED_WINDOW_ID`] and app-level `HAS_FOCUS` -> false. An
+  ///   independent UIAbility window (NativeWindowAbility, no stage events)
+  ///   reports focus only through this per-window path, so its loss edge is
+  ///   the only place that can clear `HAS_FOCUS`; clearing it here is also
+  ///   correct for the primary window because a loss edge for the recorded
+  ///   holder means no window holds focus (a subsequent gain sets it again).
+  ///   The snapshot clears even when the mirror entry is missing so a missed
+  ///   mirror write cannot leave it stuck.
   /// - same-state edges (`focused=true` && last==W; `focused=false` &&
   ///   last!=W): swallowed -- zero WindowEvents, zero mirror writes.
   fn handle_pending_window_focus(
@@ -1284,6 +1299,7 @@ impl<T: 'static> EventLoop<T> {
       if super::window::mirror_focused_bit(window_id) {
         Self::apply_blur(event_loop_cell, window_id);
       }
+      HAS_FOCUS.store(false, Ordering::Relaxed);
       LAST_FOCUSED_WINDOW_ID.store(NO_FOCUSED_WINDOW_ID, Ordering::Relaxed);
       LAST_FOCUS_FROM_WINDOW_TRACKING.store(false, Ordering::Relaxed);
     }
@@ -1386,8 +1402,27 @@ impl<T: 'static> EventLoop<T> {
         );
       }
 
-      // Issue 7: replay window ops queued against independent/sub windows
-      drain_ready_pending_window_ops(&app);
+      // Issue 7: replay window ops queued against independent/sub windows,
+      // and surface any creation handshake that settled with a failure. The
+      // failed window never exists on the ArkTS side, so queued ops were
+      // discarded by the drain; dispatch the same cleanup/Destroyed signal the
+      // embedding runtime uses to drop its window record instead of leaving a
+      // wrapper whose creation can never complete.
+      for failed_id in drain_ready_pending_window_ops(&app) {
+        log::warn!(
+          "[tao-ohos] window {} creation failed (registered = false); dropping window",
+          failed_id
+        );
+        Self::clear_pinch_baseline(failed_id);
+        Self::forget_destroyed_focus(&event_loop_cell, failed_id);
+        call_event_handler!(
+          event_loop_cell,
+          event::Event::WindowEvent {
+            window_id: window::WindowId(WindowId(failed_id)),
+            event: event::WindowEvent::Destroyed,
+          }
+        );
+      }
 
       match event {
         MainEvent::SurfaceCreate { .. } => {
@@ -1572,10 +1607,12 @@ impl<T: 'static> EventLoop<T> {
         // events, so this arm addresses the primary window. Per-window focus
         // for sub-windows and independent UIAbility windows arrives through
         // `MainEvent::WindowFocusChanged` below. HAS_FOCUS stays a single
-        // app-level bit: a stage GainedFocus sets it and the matching stage
-        // LostFocus clears it, so the bit stays in step; read sites are
-        // unchanged. The helper also performs the R21 stale-modifier reset
-        // (issue #137) before Focused(true).
+        // app-level bit: both focus sources set it on a forwarded gain and
+        // clear it on the recorded holder's loss (stage LostFocus or the
+        // per-window loss edge), so independent UIAbility windows that never
+        // receive stage events still keep it accurate. The helper also
+        // performs the R21 stale-modifier reset (issue #137) before
+        // Focused(true).
         MainEvent::GainedFocus { window_id } => {
           Self::handle_gained_focus(&event_loop_cell, window_id)
         }
@@ -1591,7 +1628,8 @@ impl<T: 'static> EventLoop<T> {
         MainEvent::LostFocus { window_id } => {
           // Phase 4 (design.md D5): mirror of GainedFocus — the ability
           // currently emits `window_id` 0 for stage events (the primary
-          // window's id); HAS_FOCUS stays app-level.
+          // window's id). HAS_FOCUS is the shared app-level bit cleared here
+          // when this stage held focus (see handle_lost_focus).
           //
           // The modifier set is deliberately NOT cleared or dispatched here
           // (rationale at handle_gained_focus): the process-global
@@ -3236,10 +3274,10 @@ mod input_tests {
         "Focused(true)".to_string(),
       ]
     );
-    // An already-empty set (first ACTIVE at startup) dispatches no redundant
-    // ModifiersChanged — only Focused(true).
+    // A duplicate gain for the already-focused holder (the other focus
+    // source reporting the same edge) is swallowed entirely.
     let evs = run_collected(|cell| EventLoop::<()>::handle_gained_focus(cell, 0));
-    assert_eq!(evs, vec!["Focused(true)".to_string()]);
+    assert!(evs.is_empty(), "duplicate gain for the focused holder must be swallowed");
     set_modifiers(ModifiersState::empty());
     LAST_FOCUSED_WINDOW_ID.store(last_focus_before, Ordering::Relaxed);
     LAST_FOCUS_FROM_WINDOW_TRACKING.store(tracking_before, Ordering::Relaxed);
@@ -3596,8 +3634,9 @@ mod focus_scale_tests {
   /// UT for #180(a) (design D7 loss edge): a loss edge applies only when the
   /// window is the recorded holder (blur write face + snapshot -> sentinel); a
   /// repeat loss edge for a window that is no longer the holder is
-  /// swallowed. HAS_FOCUS stays untouched by the drain path (stage events
-  /// own the app-level bit).
+  /// swallowed. The holder blur clears the app-level HAS_FOCUS bit (the
+  /// per-window path is the only focus source for independent UIAbility
+  /// windows).
   #[test]
   fn ut_focus_drain_loss_edge_applies_only_to_recorded_holder() {
     let _guard = WINDOW_MIRRORS_TEST_LOCK
@@ -3626,8 +3665,8 @@ mod focus_scale_tests {
       "swallowed blur must not clear the snapshot"
     );
 
-    // Holder blur: the blur write face + snapshot -> NO_FOCUSED_WINDOW_ID;
-    // HAS_FOCUS untouched.
+    // Holder blur: the blur write face + snapshot -> NO_FOCUSED_WINDOW_ID
+    // and HAS_FOCUS cleared.
     let events = run_collected::<()>(|cell| {
       EventLoop::<()>::handle_pending_window_focus(cell, W, false);
     });
@@ -3646,8 +3685,8 @@ mod focus_scale_tests {
       "holder blur must clear the snapshot"
     );
     assert!(
-      HAS_FOCUS.load(Ordering::Relaxed),
-      "drain blur must not touch the app-level HAS_FOCUS"
+      !HAS_FOCUS.load(Ordering::Relaxed),
+      "holder blur must clear the app-level HAS_FOCUS"
     );
 
     // Repeat blur now finds no holder: swallowed.
