@@ -251,9 +251,11 @@ std::thread_local! {
   /// [`crate::platform::ohos::WindowExtOpenHarmony::close`] (non-zero windows)
   /// or exiting the event loop (the id-0 main window is system-managed; the
   /// bridge rejects destroying it). Ignoring a deferred request leaves the
-  /// window open. A stage teardown (dock/shortcut terminate) is not vetoable:
-  /// `WindowDestroy` delivers `CloseRequested` followed immediately by
-  /// `Destroyed`.
+  /// window open. For a close request (title-bar ✕, back gesture, or an
+  /// accepted termination probe), `WindowCloseRequested` defers to the event
+  /// loop's close workflow. A `WindowDestroy` notification (the window is
+  /// already gone) is not vetoable: it delivers `CloseRequested` followed
+  /// immediately by `Destroyed`.
   static WINDOW_CLOSE_SUBSCRIPTIONS: std::cell::RefCell<
     std::collections::HashMap<i64, openharmony_ability_plugin_window::WindowCloseSubscription>,
   > = std::cell::RefCell::new(std::collections::HashMap::new());
@@ -528,9 +530,11 @@ static PENDING_WINDOW_OPS: std::sync::LazyLock<
 /// handshake race on the bridge executor with no FIFO guarantee — same
 /// pre-existing limitation as the UIAbility queue (wry pending_ops parity).
 /// Returns the window ids whose creation handshake explicitly settled with a
-/// failure (`registered = false`) since the previous drain. Their queued ops
-/// are discarded (never replayed against a window that does not exist) and the
-/// caller dispatches the failure cleanup to the embedding runtime.
+/// failure (`registered = false`) and were not reported by an earlier drain.
+/// The failed state stays terminal on the ability side; each id is reported
+/// once. Their queued ops are discarded (never replayed against a window that
+/// does not exist) and the caller dispatches the failure cleanup to the
+/// embedding runtime.
 pub(crate) fn drain_ready_pending_window_ops(app: &OpenHarmonyApp) -> Vec<i64> {
   let failed = app.take_failed_window_ids();
   for id in &failed {
