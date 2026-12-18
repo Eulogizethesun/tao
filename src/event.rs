@@ -170,12 +170,15 @@ pub enum Event<'a, T: 'static> {
   /// (`UIAbility.onPrepareToTerminateAsync`, API 15+, requires
   /// `ohos.permission.PREPARE_APP_TERMINATE`).
   ///
-  /// Fired BEFORE any teardown for window-close-button / taskbar / tray exits.
+  /// Fired BEFORE any teardown for window-close-button / taskbar / tray exits,
+  /// and before the window close-interceptor chain (`WindowCloseRequested`).
   /// Unlike [`Event::LoopDestroyed`] the handler records its answer on the
   /// shared slot: `answer.prevent()` (= tauri's `prevent_exit()`) keeps the app
-  /// running - the ArkTS caller cancels the termination - otherwise the system
-  /// proceeds to the normal destroy chain. The reference is only valid for
-  /// the duration of this synchronous dispatch.
+  /// running - the ArkTS caller cancels the termination and no
+  /// `CloseRequested` is dispatched - otherwise the ability hands the request
+  /// to its close interceptors and the system proceeds to the normal destroy
+  /// chain. The reference is only valid for the duration of this synchronous
+  /// dispatch.
   ///
   /// ## Platform-specific
   ///
