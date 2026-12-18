@@ -78,10 +78,10 @@ static LAST_EFFECTIVE_THEME: AtomicU8 = AtomicU8::new(EFFECTIVE_THEME_UNSEEDED);
 /// and focus lifetime, so another instance's stage LostFocus does not release
 /// it. A destroyed holder is released by `EventLoop::forget_destroyed_focus`.
 /// Their semantics
-/// remain asymmetric in one place: a duplicate stage GainedFocus
-/// re-dispatches `Focused(true)` (no same-state swallow) and a stage gain
-/// over a callback-focused holder does NOT pair-clear the old holder's
-/// focused bit.
+/// remain asymmetric in one place: a stage GainedFocus over a
+/// callback-focused holder does NOT pair-clear the old holder's focused bit.
+/// A duplicate stage GainedFocus for the already-recorded holder is swallowed
+/// like the other same-state duplicate edges (no second `Focused(true)`).
 /// Read and written from the single-threaded run_loop dispatch only
 /// -- Relaxed matches the HAS_FOCUS discipline.
 ///
