@@ -1680,7 +1680,8 @@ impl Window {
   /// (the id-0 main window and spawned instances, id > 0) report a title-bar
   /// height of 0 (determined by the window kind, no WARN) and still require
   /// valid rects. A rejected call surfaces as a bridge error; tao logs the
-  /// WARN below and does NOT retry — the size-constraint cache keeps the
+  /// WARN below (the same message on both the direct and deferred dispatch
+  /// paths) and does NOT retry — the size-constraint cache keeps the
   /// values, and a later `set_inner_size_constraints` /
   /// `set_min_inner_size` / `set_max_inner_size` call re-dispatches them.
   /// A decor change after dispatch is the caller's business; re-dispatching
@@ -1703,7 +1704,7 @@ impl Window {
           .await
         {
           log::warn!(
-            "[tao-ohos] set_client_limits failed for window {}: {:?}",
+            "[tao-ohos] set_client_limits failed for window {} (limits not applied; geometry may not be ready yet, cached values re-dispatch on the next constraint call): {:?}",
             window_id,
             e
           );
