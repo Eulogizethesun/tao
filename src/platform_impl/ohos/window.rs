@@ -230,8 +230,9 @@ std::thread_local! {
   /// bypassing the app (the title-bar ✕ path regressed that way when
   /// `windowWillClose` interception was introduced on API 15).
   ///
-  /// Terminate path ordering: `NativeAbility.onPrepareToTerminateAsync` first
-  /// runs the lifecycle `onPrepareToTerminate` probes (Rust receives the
+  /// Terminate path ordering: `NativeAbility.onPrepareToTerminate` /
+  /// `onPrepareToTerminateAsync` first runs the lifecycle
+  /// `onPrepareToTerminate` probes (Rust receives the
   /// cancellable `Event::PrepareToTerminate`); only when no probe prevents the
   /// exit does it call `requestWindowClose`, which consults this interceptor
   /// chain. So a probe veto stops the close before `CloseRequested` is ever

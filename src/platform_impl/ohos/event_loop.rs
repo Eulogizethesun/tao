@@ -1860,8 +1860,10 @@ impl<T: 'static> EventLoop<T> {
           );
         }
         MainEvent::PrepareToTerminate { answer } => {
-          // PC/2in1 pre-close probe (UIAbility.onPrepareToTerminateAsync, issue
-          // Eulogizethesun/tauri#103): the cancellable counterpart of the
+          // 2in1/tablet Ability pre-termination probe
+          // (UIAbility.onPrepareToTerminate on API 12-14 /
+          // onPrepareToTerminateAsync on API 15+, issue Eulogizethesun/tauri#103):
+          // the cancellable counterpart of the
           // MainEvent::Destroy → LoopDestroyed path above. Forwarded as a
           // dedicated Event so tauri-runtime-wry runs its ExitRequested
           // dispatch BEFORE any teardown and records the decision on `answer`
