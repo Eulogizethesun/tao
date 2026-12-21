@@ -1051,6 +1051,37 @@ impl<T: 'static> EventLoop<T> {
     );
   }
 
+  /// Handle `MainEvent::PrepareToTerminate` (the 2in1/tablet Ability
+  /// pre-termination probe — `UIAbility.onPrepareToTerminate` on API 12-14 /
+  /// `onPrepareToTerminateAsync` on API 15+): forward the cancellable probe to
+  /// the embedder so it can record its decision on `answer` before any
+  /// teardown. Extracted so tests exercise the real probe dispatch (including
+  /// the PC/2in1 `onPrepareToTerminate` path) without a live ability.
+  fn handle_prepare_to_terminate(
+    event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
+    answer: &openharmony_ability::TerminateAnswer,
+  ) {
+    call_event_handler!(event_loop_cell, event::Event::PrepareToTerminate { answer });
+  }
+
+  /// Handle `MainEvent::WindowCloseRequested` (the deferred close path:
+  /// title-bar ✕ on API 15+ via `windowWillClose`, and the ability's
+  /// `requestWindowClose` interceptor chain — including the close handoff
+  /// after an accepted `PrepareToTerminate` probe on PC/2in1): route by the
+  /// real OHOS window id so downstream runtimes see a normal tao close.
+  fn handle_window_close_requested(
+    event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
+    window_id: i64,
+  ) {
+    call_event_handler!(
+      event_loop_cell,
+      event::Event::WindowEvent {
+        window_id: window::WindowId(WindowId(window_id)),
+        event: event::WindowEvent::CloseRequested,
+      }
+    );
+  }
+
   /// Dispatches `LoopDestroyed` at most once, returning `true` when this call
   /// delivered it. Shared by `MainEvent::Destroy` and the `ControlFlow::Exit`
   /// path so an Exit retry after a failed terminate never delivers
@@ -1783,13 +1814,7 @@ impl<T: 'static> EventLoop<T> {
           // notifyWindowClose() queue and its drain are gone). Route by the
           // real OHOS window id so downstream runtimes see a normal tao
           // close.
-          call_event_handler!(
-            event_loop_cell,
-            event::Event::WindowEvent {
-              window_id: window::WindowId(WindowId(window_id)),
-              event: event::WindowEvent::CloseRequested,
-            }
-          );
+          Self::handle_window_close_requested(&event_loop_cell, window_id);
         }
         MainEvent::WindowStatusChanged { window_id, status } => {
           // #146: system window status arrives as a first-class event; apply
@@ -1871,7 +1896,7 @@ impl<T: 'static> EventLoop<T> {
           // the termination) instead of firing into an unstoppable destroy.
           // The reference lives on the ability-side NAPI closure's stack for
           // the duration of this synchronous dispatch.
-          call_event_handler!(event_loop_cell, event::Event::PrepareToTerminate { answer });
+          Self::handle_prepare_to_terminate(&event_loop_cell, answer);
         }
         MainEvent::Input(input) => {
           Self::handle_input_event(&event_loop_cell, 0, &input);
@@ -4380,5 +4405,134 @@ mod cursor_untracked_tests {
     );
     // Steady state: the latch stays tripped (the production steady state
     // after any untracked read).
+  }
+}
+
+#[cfg(test)]
+mod terminate_close_tests {
+  use super::*;
+  use openharmony_ability::TerminateAnswer;
+
+  type LoopCell<T> = Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>;
+
+  fn loop_cell<T: 'static>(handler: impl FnMut(event::Event<T>) + 'static) -> LoopCell<T> {
+    Arc::new(RefCell::new(Some(Box::new(handler))))
+  }
+
+  /// PC/2in1 `onPrepareToTerminate` path, vetoed: the probe reaches the
+  /// embedder as `Event::PrepareToTerminate`, its `answer.prevent()` is
+  /// observed by the ability-side `TerminateAnswer` (so the ArkTS caller
+  /// cancels the termination), and the probe arm itself synthesizes no close
+  /// request.
+  #[test]
+  fn ut_prepare_to_terminate_veto_records_answer_and_skips_close() {
+    let answer = TerminateAnswer::new();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let cell: LoopCell<()> = loop_cell(move |e| match e {
+      event::Event::PrepareToTerminate { answer } => {
+        sink
+          .lock()
+          .expect("terminate sink poisoned")
+          .push("PrepareToTerminate".to_string());
+        answer.prevent();
+      }
+      event::Event::WindowEvent {
+        window_id: window::WindowId(WindowId(id)),
+        event: event::WindowEvent::CloseRequested,
+      } => {
+        sink
+          .lock()
+          .expect("terminate sink poisoned")
+          .push(format!("CloseRequested({id})"));
+      }
+      _ => {}
+    });
+
+    EventLoop::<()>::handle_prepare_to_terminate(&cell, &answer);
+
+    assert!(
+      answer.is_prevented(),
+      "answer.prevent() in the handler must be visible to the ArkTS caller"
+    );
+    assert_eq!(
+      *seen.lock().expect("terminate sink poisoned"),
+      vec!["PrepareToTerminate".to_string()],
+      "a vetoed probe must not synthesize a close request"
+    );
+  }
+
+  /// PC/2in1 `onPrepareToTerminate` path, accepted: a probe that does not call
+  /// `prevent()` leaves the answer false; the ability then calls
+  /// `requestWindowClose(0, mainWindow)`, whose close interceptor dispatches
+  /// `MainEvent::WindowCloseRequested { window_id: 0 }`, which surfaces as
+  /// `WindowEvent::CloseRequested` on the primary window (the runtime's
+  /// CloseRequested / ExitRequested workflow owns the decision).
+  #[test]
+  fn ut_prepare_to_terminate_accepted_then_close_requested_reaches_primary_window() {
+    let answer = TerminateAnswer::new();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let cell: LoopCell<()> = loop_cell(move |e| match e {
+      event::Event::PrepareToTerminate { .. } => {
+        sink
+          .lock()
+          .expect("terminate sink poisoned")
+          .push("PrepareToTerminate".to_string());
+      }
+      event::Event::WindowEvent {
+        window_id: window::WindowId(WindowId(id)),
+        event: event::WindowEvent::CloseRequested,
+      } => {
+        sink
+          .lock()
+          .expect("terminate sink poisoned")
+          .push(format!("CloseRequested({id})"));
+      }
+      _ => {}
+    });
+
+    EventLoop::<()>::handle_prepare_to_terminate(&cell, &answer);
+    assert!(
+      !answer.is_prevented(),
+      "a probe that does not call prevent() must leave the termination allowed"
+    );
+    assert_eq!(
+      *seen.lock().expect("terminate sink poisoned"),
+      vec!["PrepareToTerminate".to_string()],
+      "the probe arm itself must not synthesize a close request; the ability hands off separately"
+    );
+
+    EventLoop::<()>::handle_window_close_requested(&cell, 0);
+    assert_eq!(
+      *seen.lock().expect("terminate sink poisoned"),
+      vec![
+        "PrepareToTerminate".to_string(),
+        "CloseRequested(0)".to_string(),
+      ],
+      "the PC/2in1 accepted-probe handoff must route requestWindowClose's WindowCloseRequested to the primary window's CloseRequested"
+    );
+  }
+
+  /// The per-window close path (API 15+ title-bar ✕ via `windowWillClose`,
+  /// and `NativeWindowAbility.onPrepareToTerminate`'s `requestWindowClose`):
+  /// `WindowCloseRequested` routes by the real OHOS window id, not id 0.
+  #[test]
+  fn ut_window_close_requested_routes_by_window_id() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let cell: LoopCell<()> = loop_cell(move |e| {
+      if let event::Event::WindowEvent {
+        window_id: window::WindowId(WindowId(id)),
+        event: event::WindowEvent::CloseRequested,
+      } = e
+      {
+        sink.lock().expect("terminate sink poisoned").push(id);
+      }
+    });
+
+    EventLoop::<()>::handle_window_close_requested(&cell, 7);
+
+    assert_eq!(*seen.lock().expect("terminate sink poisoned"), vec![7]);
   }
 }
