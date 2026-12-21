@@ -221,11 +221,11 @@ std::thread_local! {
   /// guard, so the registry cannot live in a cross-thread static).
   ///
   /// Each handler defers the system's close decision to the Rust event loop:
-  /// it dispatches `Event::WindowCloseRequested` and returns `true`
-  /// ("intercepted"), so the ability does not destroy the window itself. The
-  /// runtime's own close workflow (`CloseRequested` veto, `ExitRequested`
-  /// confirm gate) then decides whether the window is destroyed or the app
-  /// exits. Without a registered handler the ability answers "not
+  /// it dispatches `Event::WindowEvent { event: WindowEvent::CloseRequested }`
+  /// and returns `true` ("intercepted"), so the ability does not destroy the
+  /// window itself. The runtime's own close workflow (`CloseRequested` veto,
+  /// `ExitRequested` confirm gate) then decides whether the window is destroyed
+  /// or the app exits. Without a registered handler the ability answers "not
   /// intercepted" and the system destroys the scene session directly,
   /// bypassing the app (the title-bar ✕ path regressed that way when
   /// `windowWillClose` interception was introduced on API 15).
