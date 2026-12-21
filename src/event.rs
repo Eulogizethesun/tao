@@ -175,7 +175,7 @@ pub enum Event<'a, T: 'static> {
   /// 12-14, title-bar close-button exits), and before the window
   /// close-interceptor chain (`WindowCloseRequested`). On API 15+ title-bar
   /// close-button clicks route through per-window `windowWillClose` ->
-  /// [`Event::WindowCloseRequested`] instead, not through this probe.
+  /// `WindowCloseRequested` instead, not through this probe.
   /// Unlike [`Event::LoopDestroyed`] the handler records its answer on the
   /// shared slot: `answer.prevent()` (= tauri's `prevent_exit()`) keeps the app
   /// running - the ArkTS caller cancels the termination and no
