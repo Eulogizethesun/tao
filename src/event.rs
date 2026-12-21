@@ -180,9 +180,12 @@ pub enum Event<'a, T: 'static> {
   /// shared slot: `answer.prevent()` (= tauri's `prevent_exit()`) keeps the app
   /// running - the ArkTS caller cancels the termination and no
   /// `CloseRequested` is dispatched - otherwise the ability hands the request
-  /// to its close interceptors and the system proceeds to the normal destroy
-  /// chain. The reference is only valid for the duration of this synchronous
-  /// dispatch.
+  /// to its close interceptors (the tao window close handler intercepts it and
+  /// routes the close into the runtime's close workflow:
+  /// `WindowCloseRequested` / `CloseRequested` / main-window `ExitRequested`
+  /// gate). If no interceptor intercepts the request, the system proceeds to
+  /// the normal destroy chain. The reference is only valid for the duration of
+  /// this synchronous dispatch.
   ///
   /// ## Platform-specific
   ///
