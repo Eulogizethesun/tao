@@ -2,10 +2,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
-use openharmony_ability::window::{
-  create_os_window, set_cursor_grab, set_window_privacy_mode, WindowCreateParams,
+use openharmony_ability::window::{set_cursor_grab, set_window_privacy_mode, WindowCreateParams};
+use openharmony_ability::{
+  Configuration, OpenHarmonyApp, Rect, Size as AbilitySize, WindowPosition,
 };
-use openharmony_ability::{Configuration, OpenHarmonyApp, Rect};
 use openharmony_ability_plugin_window::WindowExt;
 
 use crate::dpi::{PhysicalPosition, PhysicalSize, PixelUnit, Position, Size};
@@ -15,8 +15,8 @@ use crate::monitor;
 use crate::window::{self, Fullscreen, ResizeDirection, Theme, WindowSizeConstraints};
 
 use super::event_loop::{
-  cursor_position_from_app, effective_theme, monitor_from_point_for_app, set_app_theme,
-  BridgeExecutor, EventLoopWindowTarget, HAS_FOCUS, LAST_DISPATCHED_RECTS,
+  cursor_position_from_app, effective_theme, monitor_from_point_for_app, spawn_set_app_theme,
+  window_seeds_focused, BridgeExecutor, EventLoopWindowTarget, HAS_FOCUS, LAST_DISPATCHED_RECTS,
 };
 use super::monitor::MonitorHandle;
 
@@ -48,6 +48,29 @@ impl From<u64> for WindowId {
   }
 }
 
+/// Converts builder-level create geometry (logical px unless already physical)
+/// into the ability's `WindowCreateParams` fields. Unspecified axes stay
+/// `None` so the system chooses size/position; a negative position is a
+/// legitimate coordinate and is preserved.
+fn window_create_geometry(
+  size: Option<Size>,
+  position: Option<Position>,
+  scale: f64,
+) -> (Option<AbilitySize>, Option<WindowPosition>) {
+  let size = size.map(|size| {
+    let p = size.to_physical::<i32>(scale);
+    AbilitySize {
+      width: p.width,
+      height: p.height,
+    }
+  });
+  let position = position.map(|position| {
+    let p = position.to_physical::<i32>(scale);
+    WindowPosition { x: p.x, y: p.y }
+  });
+  (size, position)
+}
+
 /// OHOS window kind: determines whether this window lives in a UIAbility
 /// container (UIAbility) or is a sub-window of an existing UIAbility
 /// container (SubWindow) -- created via `windowStage.createSubWindow` and
@@ -57,9 +80,10 @@ impl From<u64> for WindowId {
 ///
 /// Default is UIAbility for the first window, SubWindow for any later window.
 /// The first window must be a UIAbility (SubWindow sub-windows attach to an
-/// existing UIAbility container); subsequent UIAbility windows spawn a new
-/// EntryAbility instance via `start_ui_ability` with a pre-allocated window
-/// id (openspec multi-uiability-windows, design D1/D2).
+/// existing UIAbility container); subsequent UIAbility windows are
+/// independent `NativeWindowAbility` instances created through
+/// `create_os_window(independent: true)` (openspec multi-uiability-windows
+/// D1/D2, updated for #145).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OHOSWindowKind {
   UIAbility,
@@ -114,23 +138,28 @@ pub(crate) struct WindowStateMirror {
   /// `Window::is_focused()` -- that stays on the app-level HAS_FOCUS static
   /// (changing the read source was explicitly out of scope for #173).
   pub(crate) focused: AtomicBool,
+  /// Window kind this mirror belongs to. The event-loop focus arms use it to
+  /// tell a SubWindow holder (tied to the primary stage) from an independent
+  /// UIAbility window holder (its own stage and focus lifetime).
+  pub(crate) kind: OHOSWindowKind,
 }
 
 impl WindowStateMirror {
-  pub(crate) fn new(focused: bool) -> Self {
+  pub(crate) fn new(kind: OHOSWindowKind, focused: bool) -> Self {
     Self {
       visible: AtomicBool::new(true),
       fullscreen: AtomicBool::new(false),
       maximized: AtomicBool::new(false),
       minimized: AtomicBool::new(false),
       focused: AtomicBool::new(focused),
+      kind,
     }
   }
 
   /// Backfills system window status (issue 5, 5.3): applies a raw OHOS
-  /// `WindowStatusType` to the mirror bits. Owned by tao — the event loop
-  /// drain applies `drain_pending_window_status` entries through the
-  /// [`WINDOW_MIRRORS`] registry.
+  /// `WindowStatusType` to the mirror bits. Called by the event loop's
+  /// `MainEvent::WindowStatusChanged` arm with the mirror resolved through
+  /// the [`WINDOW_MIRRORS`] registry.
   pub(crate) fn apply_window_status(&self, status: i32) {
     match WindowStatus::from(status) {
       WindowStatus::FullScreen => {
@@ -176,14 +205,62 @@ impl WindowStateMirror {
 }
 
 /// Live window state mirrors keyed by OHOS window id (0 = main window).
-/// Populated by `Window::new`, removed on `Drop` (with lazy cleanup of dead
-/// entries in the event loop drain). The drain at the start of each MainEvent
-/// dispatch in `run_loop` applies `drain_pending_window_status` entries and
-/// synthesizes `CloseRequested` events for `drain_pending_window_closes`
-/// through this registry / window ids.
+/// Populated by `Window::new` and removed on `Drop`; the
+/// `MainEvent::WindowStatusChanged` arm lazily removes dead entries it
+/// encounters. That arm applies system window status to the resolved mirror,
+/// and the event-loop focus arms write the per-window focused bit through
+/// [`set_mirror_focused`].
 pub(crate) static WINDOW_MIRRORS: std::sync::LazyLock<
   std::sync::Mutex<std::collections::HashMap<i64, std::sync::Weak<WindowStateMirror>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+std::thread_local! {
+  /// Native close-request subscriptions keyed by OHOS window id (main/UI
+  /// thread only: [`openharmony_ability_plugin_window::on_window_close_requested`]
+  /// keeps its handler table in a `thread_local` and hands back a non-`Send`
+  /// guard, so the registry cannot live in a cross-thread static).
+  ///
+  /// Each handler defers the system's close decision to the Rust event loop:
+  /// it dispatches `Event::WindowEvent { event: WindowEvent::CloseRequested }`
+  /// and returns `true` ("intercepted"), so the ability does not destroy the
+  /// window itself. The runtime's own close workflow (`CloseRequested` veto,
+  /// `ExitRequested` confirm gate) then decides whether the window is destroyed
+  /// or the app exits. Without a registered handler the ability answers "not
+  /// intercepted" and the system destroys the scene session directly,
+  /// bypassing the app (the title-bar ✕ path regressed that way when
+  /// `windowWillClose` interception was introduced on API 15).
+  ///
+  /// Terminate path ordering: `NativeAbility.onPrepareToTerminate` /
+  /// `onPrepareToTerminateAsync` first runs the lifecycle
+  /// `onPrepareToTerminate` probes (Rust receives the
+  /// cancellable `Event::PrepareToTerminate`); only when no probe prevents the
+  /// exit does it call `requestWindowClose`, which consults this interceptor
+  /// chain. So a probe veto stops the close before `CloseRequested` is ever
+  /// dispatched, and an accepted probe hands off to the deferred
+  /// `CloseRequested` flow below.
+  ///
+  /// Populated by `Window::new`, best-effort removed on `Drop`. A removal
+  /// that happens off the creating thread leaves its entry behind, which is
+  /// harmless: window ids are monotonically allocated and never reused, so a
+  /// stale handler is unreachable (same reasoning as the `Drop` cleanup of
+  /// `LAST_DISPATCHED_RECTS`).
+  ///
+  /// Raw tao embedder contract: the deferral matches the desktop tao/winit
+  /// close model for deferred requests (title-bar ✕, back gesture) — they
+  /// arrive as `WindowEvent::CloseRequested` and the embedder decides what
+  /// happens next. Handle `CloseRequested` by calling
+  /// [`crate::platform::ohos::WindowExtOpenHarmony::close`] (non-zero windows)
+  /// or exiting the event loop (the id-0 main window is system-managed; the
+  /// bridge rejects destroying it). Ignoring a deferred request leaves the
+  /// window open. For a close request (title-bar ✕, back gesture, or an
+  /// accepted termination probe), `WindowCloseRequested` defers to the event
+  /// loop's close workflow. A `WindowDestroy` notification (the window is
+  /// already gone) is not vetoable: it delivers `CloseRequested` followed
+  /// immediately by `Destroyed`.
+  static WINDOW_CLOSE_SUBSCRIPTIONS: std::cell::RefCell<
+    std::collections::HashMap<i64, openharmony_ability_plugin_window::WindowCloseSubscription>,
+  > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
 
 /// Serializes the tests that populate [`WINDOW_MIRRORS`] with live mirrors
 /// (window.rs's `ut_set_mirror_focused_writes_and_tolerates_miss` and
@@ -203,8 +280,8 @@ pub(crate) static WINDOW_MIRRORS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mu
 /// (including the idempotent already-gone ack). The `run_loop` dispatch drains
 /// the queue and synthesizes `Event::WindowEvent::Destroyed`, giving the
 /// embedding runtime a deterministic destruction confirmation even when the
-/// ArkTS notifyWindowClose loopback (channel (b)) cannot fire -- e.g. a window
-/// already destroyed on the ArkTS side has no fresh `aboutToDisappear`.
+/// ArkTS `WindowDestroy` event loopback (channel (b)) cannot fire -- e.g. a
+/// window already destroyed on the ArkTS side has nothing left to report.
 /// Belt-and-suspenders next to (b): the downstream executor is idempotent, so
 /// a double confirmation is absorbed. Enqueue happens on the bridge executor
 /// thread; the drain runs on the main thread -- hence the mutex.
@@ -352,10 +429,11 @@ pub(crate) fn set_mirror_focused(window_id: i64, focused: bool) {
 }
 
 /// #180(a) (design D7): reads the per-window focused bit through
-/// [`WINDOW_MIRRORS`] -- the drain's paired-blur synthesis gates on it
-/// ("P 仍标记 focused=true" per the focus-state spec) so a holder whose bit
-/// was already cleared by a real stage blur is not double-blurred. An unknown
-/// or dropped mirror reads `false` (nothing to pair-clear).
+/// [`WINDOW_MIRRORS`] -- used by `handle_pending_window_focus`'s paired-blur
+/// synthesis and loss edge, `handle_lost_focus` (holder/own-window blur
+/// gates), and `forget_destroyed_focus`, so a holder whose bit was already
+/// cleared by a real stage blur is not double-blurred. An unknown or dropped
+/// mirror reads `false` (nothing to pair-clear).
 pub(crate) fn mirror_focused_bit(window_id: i64) -> bool {
   WINDOW_MIRRORS
     .lock()
@@ -363,6 +441,19 @@ pub(crate) fn mirror_focused_bit(window_id: i64) -> bool {
     .get(&window_id)
     .and_then(|weak| weak.upgrade())
     .is_some_and(|mirror| mirror.focused.load(Ordering::Acquire))
+}
+
+/// Reads the window kind of a live mirror, or `None` when the mirror is
+/// unknown or already dropped. `handle_lost_focus`'s tracking-holder release
+/// uses it to keep independent UIAbility holders across another instance's
+/// stage loss while still releasing SubWindow holders (and missing mirrors).
+pub(crate) fn mirror_window_kind(window_id: i64) -> Option<OHOSWindowKind> {
+  WINDOW_MIRRORS
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .get(&window_id)
+    .and_then(|weak| weak.upgrade())
+    .map(|mirror| mirror.kind)
 }
 
 /// #184 lazy bridge-client cache policy (shared seam for `bridge_client` and
@@ -439,7 +530,22 @@ static PENDING_WINDOW_OPS: std::sync::LazyLock<
 /// Note on ordering: replayed ops and fast-path ops dispatched after the
 /// handshake race on the bridge executor with no FIFO guarantee — same
 /// pre-existing limitation as the UIAbility queue (wry pending_ops parity).
-pub(crate) fn drain_ready_pending_window_ops() {
+/// Returns the window ids whose creation handshake explicitly settled with a
+/// failure (`registered = false`) and were not reported by an earlier drain.
+/// The failed state stays terminal on the ability side; each id is reported
+/// once. Their queued ops are discarded (never replayed against a window that
+/// does not exist) and the caller dispatches the failure cleanup to the
+/// embedding runtime.
+pub(crate) fn drain_ready_pending_window_ops(app: &OpenHarmonyApp) -> Vec<i64> {
+  let failed = app.take_failed_window_ids();
+  for id in &failed {
+    drop_pending_window_ops(*id);
+  }
+  drain_ready_pending_window_ops_with(|id| app.is_window_ready(id));
+  failed
+}
+
+fn drain_ready_pending_window_ops_with(is_ready: impl Fn(i64) -> bool) {
   let ready: Vec<(i64, Vec<PendingWindowOp>)> = {
     // Poison-tolerant like the ability-side registries this queue
     // coordinates with (window/mod.rs recovers with into_inner): the
@@ -449,11 +555,7 @@ pub(crate) fn drain_ready_pending_window_ops() {
     let mut map = PENDING_WINDOW_OPS
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let ids: Vec<i64> = map
-      .keys()
-      .filter(|id| openharmony_ability::is_window_ready(**id))
-      .copied()
-      .collect();
+    let ids: Vec<i64> = map.keys().filter(|id| is_ready(**id)).copied().collect();
     ids
       .into_iter()
       .filter_map(|id| map.remove(&id).map(|ops| (id, ops)))
@@ -474,12 +576,10 @@ pub(crate) fn drain_ready_pending_window_ops() {
   }
 }
 
-/// Discard queued ops for a window whose tao handle is gone ([`Window::drop`])
-/// or whose spawn was rolled back (the start_ui_ability Err leg — the handle
-/// still lives there, but the id must never settle). Queued attribute ops die
-/// with the window either way — the OS window outlives the handle on OHOS,
-/// but nobody is left to observe those attributes; this matches the
-/// pre-queue behavior where the dispatches simply failed.
+/// Discard queued ops for a window whose tao handle is gone ([`Window::drop`]).
+/// Queued attribute ops die with the window — the OS window outlives the
+/// handle on OHOS, but nobody is left to observe those attributes; this
+/// matches the pre-queue behavior where the dispatches simply failed.
 pub(crate) fn drop_pending_window_ops(window_id: i64) {
   let ops = PENDING_WINDOW_OPS
     .lock()
@@ -490,22 +590,45 @@ pub(crate) fn drop_pending_window_ops(window_id: i64) {
     // instead of silent. The reason is deliberately generic: this runs on
     // both the handle-drop leg and the spawn-rollback Err leg.
     log::info!(
-      "[tao-ohos] dropped {} queued window op(s) for window {} (handle dropped or spawn rolled back)",
+      "[tao-ohos] dropped {} queued window op(s) for window {} (handle dropped, spawn rolled back, or creation failed)",
       ops.len(),
       window_id
     );
   }
 }
 
-/// #168 (design D1): the enqueue/dispatch body of [`Window::dispatch_or_queue`],
-/// extracted as a free function so the creation-attr seeding path and the UTs
-/// exercise the exact production mechanic: ready -> run inline (no queue
-/// entry), not-ready -> hold in [`PENDING_WINDOW_OPS`] until
-/// [`drain_ready_pending_window_ops`] replays it. A `Window` cannot be
-/// constructed outside a bridge session, so the UT drives this entry point
-/// directly with sentinel ids (same discipline as the O10-6 queue test).
-pub(crate) fn dispatch_or_queue_op(window_id: i64, op: PendingWindowOp) {
-  if openharmony_ability::is_window_ready(window_id) {
+/// Test-only convenience wrapper around [`dispatch_or_queue_op_with_failure`]
+/// for windows that can never fail creation. The production seeding path and
+/// [`Window::dispatch_or_queue`] call the failure-aware form directly.
+#[cfg(test)]
+pub(crate) fn dispatch_or_queue_op(
+  window_id: i64,
+  is_ready: impl Fn(i64) -> bool,
+  op: PendingWindowOp,
+) {
+  dispatch_or_queue_op_with_failure(window_id, is_ready, |_| false, op);
+}
+
+/// Failure-aware body of the enqueue/dispatch path: ready -> run inline (no
+/// queue entry), not-ready -> hold in [`PENDING_WINDOW_OPS`] until
+/// [`drain_ready_pending_window_ops`] replays it, and a window whose creation
+/// handshake settled with `registered = false` is never ready and never
+/// replays; ops targeting it are dropped with a warning instead of waiting in
+/// [`PENDING_WINDOW_OPS`] forever.
+pub(crate) fn dispatch_or_queue_op_with_failure(
+  window_id: i64,
+  is_ready: impl Fn(i64) -> bool,
+  is_failed: impl Fn(i64) -> bool,
+  op: PendingWindowOp,
+) {
+  if is_failed(window_id) {
+    log::warn!(
+      "[tao-ohos] window {} creation failed: window op dropped",
+      window_id
+    );
+    return;
+  }
+  if is_ready(window_id) {
     op();
     return;
   }
@@ -528,12 +651,21 @@ pub(crate) fn dispatch_or_queue_op(window_id: i64, op: PendingWindowOp) {
   let first_queued = entry.is_empty();
   entry.push(op);
   let queued_len = entry.len();
-  let replay = if openharmony_ability::is_window_ready(window_id) {
+  let failed_now = is_failed(window_id);
+  let replay = if failed_now || is_ready(window_id) {
     map.remove(&window_id).unwrap_or_default()
   } else {
     Vec::new()
   };
   drop(map);
+  if failed_now {
+    log::warn!(
+      "[tao-ohos] window {} creation failed: dropped {} queued window op(s)",
+      window_id,
+      replay.len()
+    );
+    return;
+  }
   if first_queued {
     log::warn!(
       "[tao-ohos] window {} not ready (creation handshake pending): {} window op(s) queued",
@@ -575,6 +707,8 @@ pub(crate) fn dispatch_or_queue_op(window_id: i64, op: PendingWindowOp) {
 fn enqueue_deferred_window_op<C, F, Fut>(
   resolve: impl Fn() -> Option<C> + Send + 'static,
   runtime: &BridgeExecutor,
+  is_ready: impl Fn(i64) -> bool,
+  is_failed: impl Fn(i64) -> bool,
   window_id: i64,
   op: &str,
   make_future: F,
@@ -584,8 +718,10 @@ fn enqueue_deferred_window_op<C, F, Fut>(
 {
   let runtime = runtime.clone();
   let op = op.to_string();
-  dispatch_or_queue_op(
+  dispatch_or_queue_op_with_failure(
     window_id,
+    is_ready,
+    is_failed,
     Box::new(move || match resolve() {
       Some(client) => runtime.spawn(make_future(client)),
       None => log::warn!(
@@ -628,9 +764,9 @@ pub(crate) struct Window {
   bridge_refetch_warned: AtomicBool,
   /// Background runtime handle for spawning async bridge calls.
   runtime: BridgeExecutor,
-  /// Shared state mirror (see [`WindowStateMirror`]): the event loop drain
-  /// applies system truth to it through [`WINDOW_MIRRORS`] without owning
-  /// this window.
+  /// Shared state mirror (see [`WindowStateMirror`]): the event loop's
+  /// `MainEvent::WindowStatusChanged` arm applies system truth to it through
+  /// [`WINDOW_MIRRORS`] without owning this window.
   mirror: Arc<WindowStateMirror>,
   /// Phase 2: window decoration state (title bar visibility).
   /// AtomicBool supports runtime toggle from arbitrary threads.
@@ -643,7 +779,7 @@ pub(crate) struct Window {
   //     backfills system truth (the facade has no sync query; mirror + backfill is
   //     the only viable read source for sync is_*).
   //   - visible/fullscreen: local mirror, backfilled by windowStatusChange events
-  //     (apply_window_status, tao run_loop drain route). set_* writes intent, events write truth.
+  //     (apply_window_status, via the MainEvent::WindowStatusChanged arm). set_* writes intent, events write truth.
   //   - decorations/decoration_flags: app-owned local mirror, no system state to
   //     backfill (records app intent only; related to issue 4 semantic mismatch,
   //     out of scope for this fix).
@@ -770,28 +906,6 @@ fn ohos_pointer_style(icon: window::CursorIcon) -> i32 {
     window::CursorIcon::NeswResize => 11,
     window::CursorIcon::NwseResize => 12,
   }
-}
-
-/// Builder-requested logical geometry → the startAbility `StartOptions`
-/// tuples (`windowWidth`/`windowHeight`, `windowLeft`/`windowTop`, physical
-/// px) used by the UIAbility spawn path. An axis the builder left
-/// unspecified stays `None` so the OS default sizing/positioning applies;
-/// zero/negative values pass through unchanged — the ArkTS
-/// start-ui-ability handler rejects them asynchronously (surfaced via
-/// `note_ui_ability_spawn_rejection`, see the spawn closure in
-/// `Window::new`), which is why the builder cannot report them as an `Err`.
-fn start_options_geometry(
-  inner_size: Option<Size>,
-  position: Option<Position>,
-  scale: f64,
-) -> (Option<(i32, i32)>, Option<(i32, i32)>) {
-  let inner_size = inner_size
-    .map(|s| s.to_physical::<i32>(scale))
-    .map(|p| (p.width, p.height));
-  let position = position
-    .map(|p| p.to_physical::<i32>(scale))
-    .map(|p| (p.x, p.y));
-  (inner_size, position)
 }
 
 /// Converts tao's RGBA tuple to OHOS `0xAARRGGBB` u32 format.
@@ -949,7 +1063,8 @@ impl Window {
     // First-window latch (design D2): the first window must be a UIAbility —
     // a SubWindow attaches to an existing UIAbility container
     // (WindowManager stage) and cannot bootstrap the process. Subsequent
-    // UIAbility windows are legal and take the start_ui_ability branch below.
+    // UIAbility windows are legal and take the independent
+    // `NativeWindowAbility` branch below.
     // The bootstrap main window is created on the event-loop thread during
     // app setup, before any command can race this swap.
     let is_first_window = !FIRST_WINDOW_CREATED.swap(true, Ordering::SeqCst);
@@ -966,10 +1081,9 @@ impl Window {
       // Ok and the manager registered a label-only zombie window. On OHOS
       // runtime-wry now replies with the creation outcome and propagates the
       // failure (tauri PR of the coordinated set): `build()` rejects, no
-      // zombie registration. The log line above is retained for
-      // traceability. Unlike the mobile gate there is no
-      // note_ui_ability_spawn_rejected surface here — rejection is conveyed
-      // by the create call itself.
+      // zombie registration. Unlike the mobile gate below there is no
+      // separate rejection-record surface here — rejection is conveyed by
+      // the create call itself.
       FIRST_WINDOW_CREATED.store(false, Ordering::SeqCst);
       log::error!("the first OHOS window must be a UIAbility window (a SubWindow has no container to attach to)");
       return Err(os_error!(OsError));
@@ -982,158 +1096,96 @@ impl Window {
         // (WebViewBuilder on the existing DefaultXComponent).
         Some(0)
       } else {
-        // Subsequent UIAbility window: spawn a new EntryAbility instance via
-        // startAbility carrying this pre-allocated id (design D1). Window::new
-        // does NOT wait for the handshake (D7): register the pending ability
-        // with an event-loop waker synchronously, dispatch the startAbility
-        // want fire-and-forget on the bridge executor (HC-5: no block_on),
-        // and return immediately — wry queues webview ops for this id in its
-        // pending_ops queue until the instance registers its stage.
+        // Subsequent UIAbility window: an independent `NativeWindowAbility`
+        // instance created through `create_os_window(independent: true)`.
+        // Window::new does NOT wait for creation (D7): create_os_window
+        // opens the pending entry in the ability's `WindowCreationRegistry`
+        // and returns its pre-allocated id immediately; wry queues webview
+        // ops for this id until ArkTS `ProcessInitializer.settleWindowCreation`
+        // reports completion through `onFloatWindowRegistered` (Rust NAPI
+        // `float_window_registered` -> `WindowCreationRegistry::settle`).
         let label = pl_attrs
           .label
           .clone()
           .unwrap_or_else(|| window_attrs.title.clone());
         // OHOS form-factor gate (design.md OQ1: the mobile entry template
-        // stays singleton, no onAcceptWant). On a mobile-form build the
-        // spawn want would be routed back to the existing primary instance
-        // (onNewWant) — AMS reports no error, the new instance's
-        // onWindowStageCreate never fires, and the pending entry below
-        // would never resolve: every op queued for this window held
-        // silently forever, on a leg covered by neither the sync Err
-        // rollback nor notify_ui_ability_start_failed. Fail fast instead,
-        // before any registry state is opened. This also enforces what
-        // `supports_multiple_windows()` already declares (OHOS: desktop
-        // only) on the actual creation path.
-        //
-        // The Err is recorded under the label before returning.
-        // note_ui_ability_spawn_rejected (consumable via
-        // take_ui_ability_spawn_rejection) predates the runtime-wry reply
-        // channel: back then the `Message::CreateWindow` dispatch had no
-        // reply channel (upstream design — it logged the error and returned
-        // Ok), so build() resolved Ok with a label-only zombie window and
-        // the note was the only surface reporting the mobile fail-fast at
-        // the tauri API layer. On OHOS the create call now propagates the
-        // Err as well (tauri PR of the coordinated set); the label-keyed
-        // note is kept as a durable record and for non-tauri embedders. The
-        // label resolves BEFORE the gate for exactly this reason
-        // (runtime-wry always sets it via with_label).
+        // stays singleton and has no independent WindowAbility declared).
+        // ArkTS routes `independent: true` only on 2in1/tablet; on a
+        // mobile-form build the request would silently degrade into a
+        // sub-window of the primary instance. Fail fast instead, before any
+        // registry state is opened. This also enforces what
+        // `supports_multiple_windows()` declares (OHOS: desktop only) on the
+        // actual creation path.
         if !openharmony_ability::is_desktop_form() {
           const MOBILE_GATE_REASON: &str = "spawning an additional UIAbility window is only supported on the desktop (PC/2in1) form — this is a mobile-form build";
           log::error!("[tao-ohos] {} (label={})", MOBILE_GATE_REASON, label);
-          openharmony_ability::note_ui_ability_spawn_rejected(&label, MOBILE_GATE_REASON);
           return Err(os_error!(OsError));
         }
-        // Validate BEFORE opening any handshake state: the ArkTS
-        // start-ui-ability handler rejects an empty label synchronously
-        // (AppControlPlugin.ets), but that rejection only surfaces on the
-        // async Err leg — by then `Window::new` has already returned a live
-        // handle whose every op fails at the bridge (a zombie window). Note
-        // the tauri stack is NOT immune: tauri core only validates label
+        // The window name is the label; reject an empty one here rather than
+        // creating a nameless ability window. tauri core only validates label
         // uniqueness (WindowLabelAlreadyExists, no is_empty check) and
         // runtime-wry forwards the label verbatim, so an explicitly empty
         // label reaches this point through tauri too — THIS guard is the
-        // only empty-label interception in the whole stack.
+        // empty-label interception for the whole stack.
         if label.is_empty() {
           log::error!(
             "[tao-ohos] spawning a UIAbility window requires a non-empty label (or window title)"
           );
           return Err(os_error!(OsError));
         }
-        let window_id = openharmony_ability::next_window_id();
-        // Capability handshake (G15, mirrors the sub-window registry's
-        // create_os_window gate): only open a pending entry when the ArkTS
-        // ProcessInitializer has armed UIAbility pending tracking. A stale
-        // HAR (fresh .so, cached ArkTS) never arms it — and
-        // `register_ui_ability_stage` ships in the same HAR generation as
-        // the arming call — so the spawn stays fire-and-forget
-        // (pre-registry semantics: an unknown id reads as ready) instead
-        // of queueing ops against an entry no ArkTS code would ever
-        // settle.
-        if openharmony_ability::ui_ability_pending_tracking_enabled() {
-          openharmony_ability::register_pending_ui_ability(window_id);
-          openharmony_ability::set_ui_ability_waker(window_id, el.app.create_waker());
-        }
-        // Creation-time geometry (tao#26 review follow-up F5): the builder's
-        // `inner_size`/`position` (logical px) are converted to physical px
-        // and delivered through the startAbility StartOptions
-        // (`windowWidth`/`windowHeight`/`windowLeft`/`windowTop`, API 11+) so
-        // a spawned UIAbility window honors `.inner_size()/.position()`
-        // instead of falling back to the OS default sizing. StartOptions
-        // sizes the window rectangle (frame included) — same contract as the
-        // SubWindow branch's WindowCreateParams below; a decorated window's frame
-        // eats into the content. Unspecified axes stay unset (OS default).
-        // The bootstrap main window (id 0) remains OS/ArkTS sized — apply
-        // `set_size` after ready there.
-        //
-        // StartOptions' official constraints (tao#26 review follow-up
-        // T26-N3) — the geometry can silently NOT apply as requested:
-        // - free windows only: a window the AMS opens in a non-free mode
-        //   (e.g. split-screen) ignores StartOptions geometry entirely;
-        // - `windowLeft`/`windowTop` are relative to the TARGET display's
-        //   origin, while tao `Position` is global-screen-space and tao
-        //   never passes `displayId` — on multi-display desktops a global
-        //   coordinate is interpreted as if display-local;
-        // - the WM clamps rects that fall outside the display bounds: a
-        //   position/size partially off-screen arrives clamped, not as
-        //   requested.
-        let spawn_scale = el.app.scale() as f64;
-        let (inner_size, position) =
-          start_options_geometry(window_attrs.inner_size, window_attrs.position, spawn_scale);
-        // The webview URL is delivered after the stage registers
-        // (WebviewCreateRequest, OQ5). It is also mirrored into the want as
-        // `tauri_window_url` by the ArkTS start-ui-ability handler, but no
-        // reader consumes that key — tao always passes the empty string
-        // here, so the want parameter is bookkeeping/debug payload only.
-        let url = String::new();
-        let transparent = window_attrs.transparent;
-        let app = el.app.clone();
-        // Kept for the async rejection note below: `label` is moved into
-        // the spawn closure.
-        let note_label = label.clone();
-        el.bridge_executor.clone().spawn(async move {
-          if let Err(e) = openharmony_ability_plugin_app_control::start_ui_ability(
-            &app,
-            window_id,
-            label,
-            url,
-            transparent,
-            inner_size,
-            position,
-          )
-          .await
-          {
+        // #145 (NativeWindowAbility architecture): independent windows are
+        // thin `NativeWindowAbility` UIAbility instances created through the
+        // SAME `create_os_window` chain as sub-windows (`independent: true`).
+        // ArkTS routes the request to the host's `independentWindowAbility`
+        // and uses `native_module_name` to resolve the module whose .so was
+        // loaded; the instance reuses the process initializer and runs no
+        // plugin lifecycle of its own. The pre-allocated id comes from
+        // `create_os_window` (the ability's `WindowCreationRegistry` pending
+        // entry); the waker below replays any ops queued against the id until
+        // ArkTS `settleWindowCreation` reports completion through
+        // `onFloatWindowRegistered` (`WindowCreationRegistry::settle`). A
+        // failure settlement (`registered = false`) marks the id failed; the
+        // event loop drops its queued ops and dispatches the failure cleanup.
+        let Some(native_module_name) = el.app.module_name() else {
+          log::error!(
+            "[tao-ohos] spawning an independent UIAbility window requires the app module name (OpenHarmonyApp::module_name() is None)"
+          );
+          return Err(os_error!(OsError));
+        };
+        let (size, position) = window_create_geometry(
+          window_attrs.inner_size,
+          window_attrs.position,
+          el.app.scale() as f64,
+        );
+        let params = WindowCreateParams {
+          name: label.clone(),
+          native_module_name: Some(native_module_name),
+          decorations: window_attrs.decorations,
+          independent: true,
+          transparent: window_attrs.transparent,
+          background_color: rgba_to_ohos_color(
+            window_attrs.transparent,
+            window_attrs.background_color,
+          ),
+          // Unspecified size/position stay None so the system chooses them.
+          size,
+          position,
+          ..Default::default()
+        };
+        match el.app.create_os_window(params) {
+          Ok(id) => {
+            el.app.set_window_waker(id, el.app.create_waker());
+            Some(id)
+          }
+          Err(e) => {
             log::error!(
-              "[tao-ohos] start_ui_ability failed for window {}: {:?}",
-              window_id,
+              "[tao-ohos] create_os_window failed for independent UIAbility window {:?}: {:?}",
+              label,
               e
             );
-            // Durable, consumable record of the async rejection (tao#26
-            // review follow-up T26-N2): build() has already returned a
-            // live handle by this point — the CreateWindow reply channel
-            // closed before the spawn resolved — so without this the log
-            // line above is the only surface. A zero/negative
-            // `inner_size` reaches exactly this leg (the ArkTS
-            // start-ui-ability handler rejects non-positive width/height).
-            // Embedders (and tauri) can poll
-            // `take_ui_ability_spawn_rejection` with the label; the
-            // registry is the same one the mobile fail-fast gate notes
-            // into, so the consumption path is shared.
-            openharmony_ability::note_ui_ability_spawn_rejected(
-              &note_label,
-              &format!("start_ui_ability failed: {:?}", e),
-            );
-            // Roll back the pending entry if one was opened (G15): the
-            // ability-destroy callback never fires for a spawn that failed,
-            // so is_window_ready would stay false forever and every op
-            // queued for this window would be held silently. Unregister
-            // BEFORE dropping the queued ops: an unknown id reads as ready,
-            // so an op racing in between dispatches immediately (bridge
-            // call fails with a warn) instead of being stranded forever.
-            openharmony_ability::unregister_pending_ui_ability(window_id);
-            drop_pending_window_ops(window_id);
+            return Err(os_error!(OsError));
           }
-        });
-        Some(window_id)
+        }
       }
     } else {
       // SubWindow: create a new OS-level sub-window via create_os_window.
@@ -1143,48 +1195,40 @@ impl Window {
         .clone()
         .unwrap_or_else(|| window_attrs.title.clone());
       // Honor the builder's inner_size/position (logical px → physical) so a
-      // A SubWindow WebviewWindow sized via `.inner_size()/.position()` actually
-      // applies. Without this, createOSWindow falls back to the 800×600 default
-      // and ignores the requested geometry entirely.
-      let scale = el.app.scale() as f64;
-      let (width, height) = window_attrs
-        .inner_size
-        .map(|s| {
-          let p = s.to_physical::<i32>(scale);
-          (p.width, p.height)
-        })
-        .unwrap_or((800, 600));
-      let (x, y) = window_attrs
-        .position
-        .map(|p| {
-          let phys = p.to_physical::<i32>(scale);
-          (phys.x, phys.y)
-        })
-        .unwrap_or((100, 100));
+      // SubWindow WebviewWindow sized via `.inner_size()/.position()` actually
+      // applies. Unspecified axes stay None so the system chooses them.
+      let (size, position) = window_create_geometry(
+        window_attrs.inner_size,
+        window_attrs.position,
+        el.app.scale() as f64,
+      );
       let params = WindowCreateParams {
         name: label.clone(),
-        width,
-        height,
-        x,
-        y,
         decorations: window_attrs.decorations,
         transparent: window_attrs.transparent,
         background_color: rgba_to_ohos_color(
           window_attrs.transparent,
           window_attrs.background_color,
         ),
+        size,
+        position,
+        // #145 added display_id / focus / independent / window_type / show /
+        // modal / native_module_name; a SubWindow keeps all their defaults
+        // (independent: false routes through the Float sub-window path).
+        ..Default::default()
       };
-      match create_os_window(params) {
+      match el.app.create_os_window(params) {
         Ok(id) => {
           // Sub-window creation race (issue-7 addendum): create_os_window opened a pending
           // registry entry for this id (capability handshake permitting) before
           // dispatching the TSFN; attach the event-loop waker NOW so the settle
-          // notify (notify_float_window_registered) wakes the loop and replays
-          // any ops queued against the pre-registration window. If the ArkTS
-          // chain already settled (synchronous pre-throw reject), the entry is
-          // gone and set_float_window_waker wakes anyway — the drain pass then
-          // finds this id ready and replays (review V2).
-          openharmony_ability::set_float_window_waker(id, el.app.create_waker());
+          // waker (`WindowCreationRegistry::settle`, reached from ArkTS
+          // `onFloatWindowRegistered` / failure settlement) wakes the loop and
+          // replays any ops queued against the pre-registration window. If the
+          // ArkTS chain already settled (synchronous pre-throw reject), the
+          // entry is gone and set_window_waker wakes anyway — the drain pass
+          // then finds this id ready (or failed) and replays or drops (review V2).
+          el.app.set_window_waker(id, el.app.create_waker());
           Some(id)
         }
         Err(e) => {
@@ -1214,11 +1258,16 @@ impl Window {
     };
     let runtime = el.bridge_executor.clone();
 
-    // #173: seed the mirror's per-window focused bit from the app-level
-    // HAS_FOCUS snapshot at registration time -- the focus arms only write on
-    // transitions, so without the seed the bit would stay false for a window
-    // created while the app already had focus.
-    let mirror = Arc::new(WindowStateMirror::new(HAS_FOCUS.load(Ordering::Relaxed)));
+    // #173: seed the mirror's per-window focused bit at registration time --
+    // the focus arms only write on transitions, so without the seed the bit
+    // would stay false for a window created while it already held focus. Only
+    // the window named by the focus snapshot (or the primary window while the
+    // snapshot is empty) starts focused; a sub-window created while another
+    // window holds focus must not inherit the app-level HAS_FOCUS bit.
+    let mirror = Arc::new(WindowStateMirror::new(
+      kind,
+      window_seeds_focused(window_id.unwrap_or(0)),
+    ));
     // Seed the size-constraint cache from the builder (previously the builder
     // values were ignored — the four slots stayed 0 until a runtime
     // set_min/max_inner_size call): logical → physical via the real scale.
@@ -1245,13 +1294,33 @@ impl Window {
       title: std::sync::Mutex::new(None),
     };
 
-    // Register the state mirror so the event loop drain can apply
-    // windowStatusChange backfill to this window without owning it.
+    // Register the state mirror so the event loop's WindowStatusChanged arm
+    // can apply system status backfill to this window without owning it.
     if let Some(id) = window_id {
       WINDOW_MIRRORS
         .lock()
-        .expect("WINDOW_MIRRORS poisoned")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(id, Arc::downgrade(&mirror));
+    }
+
+    // Register the native close request interceptor. ArkTS consults it from
+    // `windowWillClose` (API 15+) and from `onPrepareToTerminate` (after the
+    // lifecycle PrepareToTerminate probes accepted the exit); the handler
+    // dispatches the standard `WindowCloseRequested` event and returns true
+    // ("intercepted"), so the runtime's close workflow (CloseRequested veto /
+    // ExitRequested confirm gate) owns the decision. Returning without a
+    // handler would let the system destroy the scene session immediately (see
+    // WINDOW_CLOSE_SUBSCRIPTIONS).
+    if let Some(id) = window_id {
+      let app = el.app.clone();
+      let subscription =
+        openharmony_ability_plugin_window::on_window_close_requested(id, move || {
+          app.dispatch_window_close_requested(id);
+          true
+        });
+      WINDOW_CLOSE_SUBSCRIPTIONS.with(|subscriptions| {
+        subscriptions.borrow_mut().insert(id, subscription);
+      });
     }
 
     // Push builder-specified size constraints to the system right away —
@@ -1393,7 +1462,12 @@ impl Window {
     let Some(window_id) = self.window_id else {
       return;
     };
-    dispatch_or_queue_op(window_id, op);
+    dispatch_or_queue_op_with_failure(
+      window_id,
+      |id| self.app.is_window_ready(id),
+      |id| self.app.is_window_failed(id),
+      op,
+    );
   }
 
   /// Future convenience over [`Self::dispatch_or_queue`]: the future is
@@ -1426,6 +1500,8 @@ impl Window {
     enqueue_deferred_window_op(
       move || app.window().ok(),
       &self.runtime,
+      |id| self.app.is_window_ready(id),
+      |id| self.app.is_window_failed(id),
       window_id,
       op,
       make_future,
@@ -1556,11 +1632,13 @@ impl Window {
     } else if plan.maximized {
       self.set_maximized(true);
     }
-    // focused: upstream never calls set_focus() from the attribute, and the
-    // OHOS backend does not consume the creation-time focus intent either --
-    // the window keeps its system-default focusability (keyboard events and
-    // IME binding intact). Persistent unfocusability is the explicit runtime
-    // `set_focusable(false)` API's business, not a creation attr. The
+    // focused: upstream never calls set_focus() from the attribute, and tao
+    // does not forward the creation-time focus intent (`WindowCreateParams`
+    // and `SubWindowOptions` carry a `focus` field in openharmony-ability,
+    // but this backend leaves it unset) -- the window keeps its
+    // system-default focusability (keyboard events and IME binding intact).
+    // Persistent unfocusability is the explicit runtime `set_focusable(false)`
+    // API's business, not a creation attr. The
     // attribute default is `true`, so only an explicit `false` reaches here
     // (builder `focused(false)` and the tauri config `focus: false` forwarded
     // by runtime-wry); emit a single searchable info line, exactly once per
@@ -1571,7 +1649,7 @@ impl Window {
       // already-created window (both creation branches resolve an id first).
       if let Some(window_id) = self.window_id {
         log::info!(
-          "[tao-ohos] creation attrs focused(false) is ignored for window {}: OpenHarmony has no create-unfocused-but-focusable expression, so the window stays focusable (keyboard events and IME work); call set_focusable(false) after creation if you need a persistently unfocusable window",
+          "[tao-ohos] creation attrs focused(false) is ignored for window {}: tao does not forward creation-time focus (the window stays focusable; keyboard events and IME work); call set_focusable(false) after creation if you need a persistently unfocusable window",
           window_id
         );
       }
@@ -1584,44 +1662,50 @@ impl Window {
   /// `set_inner_size_constraints`, `set_min_inner_size` /
   /// `set_max_inner_size`) updates the cache first and funnels through here.
   ///
-  /// Inner→outer chrome compensation (review R12, closing the issue #97
-  /// semantics gap): OHOS `setWindowLimits` constrains the OUTER windowRect,
-  /// so the ArkTS "set-limits" action (plugins/window WindowPlugin.ets)
-  /// compensates with the precise system chrome from one
-  /// `getWindowProperties()` snapshot — the same algorithm as `resize-inner`
-  /// (`chrome = windowRect − drawableRect` per axis). Non-zero slots only (0
-  /// = no limit stays 0); sub-windows are decorEnabled:false so their
-  /// chrome is 0 by construction; when a UIAbility-kind window's snapshot
-  /// (the id-0 main window's) is unreadable (e.g. the builder-time dispatch
-  /// racing content load) the ArkTS side
-  /// degrades to uncompensated inner-sized limits with a WARN instead of
-  /// failing — limits are boundaries, not targets. A decor change after
-  /// dispatch is the caller's business; re-dispatching on decor changes
-  /// remains an open follow-up.
-  /// A spawned UIAbility instance (windowId > 0) instead takes set-limits'
-  /// silent chrome-0 arm on the drawable-degenerate path -- the same
-  /// uncompensated degrade, and that arm raises no WARN (the WARN-degrade
-  /// arm is main-window-only; the two rect-validation throws above it are
-  /// caught by the handler's catch block, whose WARN fires for any window).
+  /// Inner→outer chrome compensation (review R12 / issue #97 semantics): the
+  /// cached values are INNER (client-area) limits, but OHOS `setWindowLimits`
+  /// constrains the OUTER windowRect. Since openharmony-ability #148 split the
+  /// bridge actions, the compensation lives in the ArkTS "set-client-limits"
+  /// action (plugins/window WindowPlugin.ets) — it adds the precise system
+  /// chrome / visible FloatPage CSD title bar from one `getWindowProperties()`
+  /// snapshot (the same algorithm as `resize-inner`: chrome = windowRect −
+  /// drawableRect per axis). The raw "set-limits" action is outer-frame only.
+  /// Non-zero slots only (0 = no limit stays 0); sub-windows are
+  /// decorEnabled:false so their chrome is 0 by construction. Geometry
+  /// readiness is enforced on the ArkTS side, not degraded: `set-client-limits`
+  /// calls `computeClientGeometry`, which throws when the window-rect /
+  /// drawable-rect pair is invalid, when a Float window's title-bar
+  /// `FrameNode` is not mounted or not measured yet, or when the measured bar
+  /// is not a positive integer (`WindowGeometryMath.ets`,
+  /// `WindowManager.ets` / `WindowRectSampler.ets`). UIAbility windows
+  /// (the id-0 main window and spawned instances, id > 0) report a title-bar
+  /// height of 0 (determined by the window kind, no WARN) and still require
+  /// valid rects. A rejected call surfaces as a bridge error; tao logs the
+  /// WARN below (the same message on both the direct and deferred dispatch
+  /// paths) and does NOT retry — the size-constraint cache keeps the
+  /// values, and a later `set_inner_size_constraints` /
+  /// `set_min_inner_size` / `set_max_inner_size` call re-dispatches them.
+  /// A decor change after dispatch is the caller's business; re-dispatching
+  /// on decor changes remains an open follow-up.
   fn apply_window_limits(&self, window_id: i64) {
     let min_w = self.min_inner_width.load(Ordering::Acquire) as i64;
     let min_h = self.min_inner_height.load(Ordering::Acquire) as i64;
     let max_w = self.max_inner_width.load(Ordering::Acquire) as i64;
     let max_h = self.max_inner_height.load(Ordering::Acquire) as i64;
-    let Some(client) = self.bridge_client("set_window_limits") else {
+    let Some(client) = self.bridge_client("set_client_limits") else {
       // PR review fix T1: the builder-time constraints dispatch (a seed leg
       // like the ones in seed_creation_attrs) was dropped when the bridge
       // client was not yet resolvable -- the cache slots kept the values but
       // the system limits were never pushed. Defer with a replay-time
       // resolution (values captured as of call time, the same queue
       // semantics as spawn_or_queue).
-      self.spawn_or_queue_deferred("set_window_limits", move |client| async move {
+      self.spawn_or_queue_deferred("set_client_limits", move |client| async move {
         if let Err(e) = client
-          .set_window_limits(window_id, min_w, min_h, max_w, max_h)
+          .set_client_limits(window_id, min_w, min_h, max_w, max_h)
           .await
         {
           log::warn!(
-            "[tao-ohos] set_window_limits failed for window {}: {:?}",
+            "[tao-ohos] set_client_limits failed for window {} (limits not applied; geometry may not be ready yet, cached values re-dispatch on the next constraint call): {:?}",
             window_id,
             e
           );
@@ -1631,11 +1715,11 @@ impl Window {
     };
     self.spawn_or_queue(async move {
       if let Err(e) = client
-        .set_window_limits(window_id, min_w, min_h, max_w, max_h)
+        .set_client_limits(window_id, min_w, min_h, max_w, max_h)
         .await
       {
         log::warn!(
-          "[tao-ohos] set_window_limits failed for window {}: {:?}",
+          "[tao-ohos] set_client_limits failed for window {} (limits not applied; geometry may not be ready yet, cached values re-dispatch on the next constraint call): {:?}",
           window_id,
           e
         );
@@ -2039,7 +2123,7 @@ impl Window {
   /// synthesizes `Event::WindowEvent::Destroyed` (design D2 channel (a)) --
   /// the deterministic confirmation for the embedding runtime's
   /// confirmation-driven accounting, covering the paths where the ArkTS
-  /// notifyWindowClose loopback cannot fire. A failed resolve stays silent on
+  /// `WindowDestroy` event loopback cannot fire. A failed resolve stays silent on
   /// the event lane (design D3: failure = no event, the caller keeps its
   /// accounting) but is ACCOUNTED: issue Eulogizethesun/tauri#255 -- the id
   /// goes into [`DESTROY_FAILURES`] (the failure twin of the confirmation
@@ -2052,8 +2136,7 @@ impl Window {
   ///
   /// Residual boundary of that accounting (disclosed, not fixed -- issue
   /// Eulogizethesun/tauri#255 review): the future discarded before it can
-  /// run ([`drop_pending_window_ops`]: `Drop for Window`, or the
-  /// `start_ui_ability` Err rollback in `Window::new`) IS covered — its
+  /// run ([`drop_pending_window_ops`]: `Drop for Window`) IS covered — its
   /// [`DestroyAccountingGuard`] Drop performs the enqueue+wake at discard
   /// time. What remains uncovered: leg (c)'s future spawned onto the bridge
   /// executor but never POLLED — a runtime that wedges after spawn (bridge
@@ -2069,18 +2152,15 @@ impl Window {
   pub fn close(&self) {
     let Some(window_id) = self.window_id else {
       // Failure leg (a) — DEFENSIVE, unreachable today: every `Window::new`
-      // branch assigns an id before the `Window` exists (bootstrap 0,
-      // `next_window_id`, or the `create_os_window` pre-allocation); a
-      // synchronous failure returns Err and never constructs a `Window`, and
-      // the async spawn failure rolls back with the id already assigned. The
+      // branch assigns an id before the `Window` exists (bootstrap 0 or the
+      // `create_os_window` pre-allocation); a synchronous failure returns
+      // Err and never constructs a `Window`. The
       // arm stays because `window_id` is an `Option` the runtime can observe
       // at its initiate site (WindowExtOpenHarmony::window_id()) and close()
       // must stay total: nothing was dispatched and there is no id to key a
       // DESTROY_FAILURES record on (0 is the main window's REAL id, so no
       // sentinel is safe).
-      log::warn!(
-        "close: no OHOS id (defensive arm, unreachable today) — nothing dispatched"
-      );
+      log::warn!("close: no OHOS id (defensive arm, unreachable today) — nothing dispatched");
       return;
     };
     let Some(client) = self.bridge_client("close") else {
@@ -2906,9 +2986,12 @@ impl Window {
 
   pub fn set_theme(&self, theme: Option<Theme>) {
     // Bare call (no receipt): keep the legacy contract — the intent mirror
-    // stands even when the bridge call is rejected; log the reason only.
-    if let Err(reason) = set_app_theme(&self.app, theme) {
-      log::warn!("[tao-ohos] set_theme: bridge call not accepted (bare, intent kept): {}", reason);
+    // stands even when no bridge client is available; log the reason only.
+    if let Err(reason) = spawn_set_app_theme(&self.app, &self.runtime, theme, None) {
+      log::warn!(
+        "[tao-ohos] set_theme: bridge client not available (bare, intent kept): {}",
+        reason
+      );
     }
   }
 
@@ -3022,31 +3105,36 @@ impl Drop for Window {
   /// Eulogizethesun/tauri#97 removed the whole estimation chain.)
   fn drop(&mut self) {
     if let Some(window_id) = self.window_id {
-      WINDOW_MIRRORS
-        .lock()
-        .expect("WINDOW_MIRRORS poisoned")
-        .remove(&window_id);
       // Same poisoning policy as the ContentRectChange arm (issue
       // Eulogizethesun/tauri#135): recover the map rather than skipping the
       // remove — a skipped remove would leave a stale entry (harmless while
       // window ids are monotonically allocated and never reused, but the
       // consistency costs nothing).
+      WINDOW_MIRRORS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&window_id);
       LAST_DISPATCHED_RECTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(&window_id);
       // Issue 7: discard ops still queued against this window (its creation
-      // handshake never completed before the handle went away), recycle the
-      // UIAbility pending-registry entry (waker included — mirrors the
-      // start_ui_ability Err-leg rollback in `Window::new`; without it, an
-      // entry whose spawn AMS silently swallowed stays registered with a
-      // live waker until process exit), and drop the sub-window pending-registry
-      // entry so a late settle notify no-ops instead of waking a dead id.
-      // Both unregisters are idempotent no-ops for unknown ids (the primary
-      // window's id 0 was never registered as pending).
-      openharmony_ability::unregister_pending_ui_ability(window_id);
+      // handshake never completed before the handle went away) and detach its
+      // creation waker. The pending entry stays until creation settles (or the
+      // bridge session resets); ArkTS receiving the request only clears
+      // `intake_pending`, so a late settle still sees the request and an
+      // immediate close waits for it. Both calls are idempotent no-ops for
+      // unknown ids (the primary window's id 0 was never registered as
+      // pending).
       drop_pending_window_ops(window_id);
-      openharmony_ability::unregister_pending_float(window_id);
+      self.app.clear_window_waker(window_id);
+      // Best-effort native close-handler removal (see
+      // WINDOW_CLOSE_SUBSCRIPTIONS). An off-thread drop leaves the entry
+      // behind, which is unreachable: window ids are monotonic and never
+      // reused.
+      WINDOW_CLOSE_SUBSCRIPTIONS.with(|subscriptions| {
+        subscriptions.borrow_mut().remove(&window_id);
+      });
     }
   }
 }
@@ -3061,8 +3149,77 @@ pub fn keycode_from_scancode(_scancode: u32) -> KeyCode {
 
 #[cfg(test)]
 mod tests {
+
+  /// Test-local stand-in for the ability's removed process-global pending
+  /// window registry. The real pending set is now owned by each
+  /// OpenHarmonyApp (created only inside a bridge session), so the UTs fake
+  /// the readiness predicate with the same semantics: registered ids are
+  /// not-ready, unknown ids read as ready.
+  static TEST_PENDING_WINDOWS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<i64>>,
+  > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+  fn test_register_pending_float(id: i64) {
+    TEST_PENDING_WINDOWS
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .insert(id);
+  }
+
+  fn test_unregister_pending_float(id: i64) {
+    TEST_PENDING_WINDOWS
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .remove(&id);
+  }
+
+  fn test_is_window_ready(id: i64) -> bool {
+    !TEST_PENDING_WINDOWS
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .contains(&id)
+  }
+
+  fn test_drain_ready_pending_window_ops() {
+    drain_ready_pending_window_ops_with(test_is_window_ready);
+  }
+
+  fn test_dispatch_or_queue_op(window_id: i64, op: PendingWindowOp) {
+    dispatch_or_queue_op(window_id, test_is_window_ready, op);
+  }
+
+  /// T33-7: an op targeting a window whose creation handshake settled with
+  /// `registered = false` is dropped immediately (never replayed, never
+  /// queued); the failed id is never treated as ready.
+  #[test]
+  fn ut_failed_creation_drops_window_op_without_queueing() {
+    const FAILED_ID: i64 = i64::MAX - 23;
+    let queue = || {
+      PENDING_WINDOW_OPS
+        .lock()
+        .expect("PENDING_WINDOW_OPS poisoned")
+    };
+    drop_pending_window_ops(FAILED_ID);
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let flag = ran.clone();
+    dispatch_or_queue_op_with_failure(
+      FAILED_ID,
+      test_is_window_ready,
+      |id| id == FAILED_ID,
+      Box::new(move || flag.store(true, Ordering::SeqCst)),
+    );
+    assert!(
+      !ran.load(Ordering::SeqCst),
+      "op for a failed window must not run"
+    );
+    assert!(
+      !queue().contains_key(&FAILED_ID),
+      "op for a failed window must not be queued"
+    );
+  }
+
   use super::*;
-  use crate::dpi::{LogicalPosition, LogicalSize};
 
   // Size regression coverage (set → readback exact equality, float decor=0
   // readback, save/restore zero drift — run on a DPR ≠ 1 device)
@@ -3113,75 +3270,6 @@ mod tests {
     );
   }
 
-  // T26-N4: the StartOptions geometry conversion (logical px → physical px
-  // tuples for the UIAbility spawn). Unspecified axes must stay `None` (the
-  // OS default sizing applies); DPR ≠ 1 rescales via dpi's round-half-away
-  // i32 conversion; zero/negative values pass through unchanged for the
-  // ArkTS handler to reject asynchronously.
-  #[test]
-  fn start_options_geometry_unspecified_axes_stay_none() {
-    let (size, pos) = start_options_geometry(None, None, 2.0);
-    assert_eq!(size, None);
-    assert_eq!(pos, None);
-  }
-
-  #[test]
-  fn start_options_geometry_identity_at_dpr_one() {
-    let (size, pos) = start_options_geometry(
-      Some(Size::Logical(LogicalSize::new(800.0, 600.0))),
-      Some(Position::Logical(LogicalPosition::new(10.0, 20.0))),
-      1.0,
-    );
-    assert_eq!(size, Some((800, 600)));
-    assert_eq!(pos, Some((10, 20)));
-  }
-
-  #[test]
-  fn start_options_geometry_rescales_at_non_integer_dpr() {
-    // 1.5×: dpi's i32 Pixel conversion rounds half away from zero
-    // (10.5 → 11; 800/400/20 scale exactly).
-    let (size, pos) = start_options_geometry(
-      Some(Size::Logical(LogicalSize::new(800.0, 400.0))),
-      Some(Position::Logical(LogicalPosition::new(7.0, 20.0))),
-      1.5,
-    );
-    assert_eq!(size, Some((1200, 600)));
-    assert_eq!(pos, Some((11, 30)));
-    // 2.0×: plain doubling.
-    let (size, _) = start_options_geometry(
-      Some(Size::Logical(LogicalSize::new(800.0, 600.0))),
-      None,
-      2.0,
-    );
-    assert_eq!(size, Some((1600, 1200)));
-  }
-
-  #[test]
-  fn start_options_geometry_physical_values_ignore_scale() {
-    let (size, pos) = start_options_geometry(
-      Some(Size::Physical(PhysicalSize::new(1024, 768))),
-      Some(Position::Physical(PhysicalPosition::new(5, 6))),
-      2.5,
-    );
-    assert_eq!(size, Some((1024, 768)));
-    assert_eq!(pos, Some((5, 6)));
-  }
-
-  #[test]
-  fn start_options_geometry_zero_and_negative_pass_through() {
-    // Not clamped and not dropped here: the ArkTS start-ui-ability handler
-    // rejects non-positive width/height asynchronously (T26-N2's
-    // note_ui_ability_spawn_rejection surface), so the conversion itself
-    // must forward the request verbatim.
-    let (size, pos) = start_options_geometry(
-      Some(Size::Logical(LogicalSize::new(0.0, -5.0))),
-      Some(Position::Logical(LogicalPosition::new(-3.0, 0.0))),
-      2.0,
-    );
-    assert_eq!(size, Some((0, -10)));
-    assert_eq!(pos, Some((-6, 0)));
-  }
-
   // O10-6: PENDING_WINDOW_OPS lifecycle — hold while the creation handshake is
   // pending, FIFO replay once it completes, discard on handle drop. The
   // enqueue leg replicates dispatch_or_queue's one-line push (a `Window`
@@ -3200,14 +3288,14 @@ mod tests {
     };
     // Idempotent reset so a previously failed run cannot leak registry
     // entries that would pin these ids as "not ready".
-    openharmony_ability::unregister_pending_ui_ability(HELD_ID);
-    openharmony_ability::unregister_pending_ui_ability(DROPPED_ID);
+    test_unregister_pending_float(HELD_ID);
+    test_unregister_pending_float(DROPPED_ID);
     drop_pending_window_ops(HELD_ID);
     drop_pending_window_ops(DROPPED_ID);
 
     // 1. Hold: a queued op stays unexecuted while the handshake is pending.
-    openharmony_ability::register_pending_ui_ability(HELD_ID);
-    assert!(!openharmony_ability::is_window_ready(HELD_ID));
+    test_register_pending_float(HELD_ID);
+    assert!(!test_is_window_ready(HELD_ID));
     // Two ops with an order log so the FIFO claim is asserted, not just
     // "some op ran".
     let order: Arc<std::sync::Mutex<Vec<u32>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3217,7 +3305,7 @@ mod tests {
         order.lock().expect("order log poisoned").push(step);
       }));
     }
-    drain_ready_pending_window_ops();
+    test_drain_ready_pending_window_ops();
     assert!(
       order.lock().expect("order log poisoned").is_empty(),
       "op ran while the creation handshake was pending"
@@ -3231,9 +3319,9 @@ mod tests {
     // 2. Replay: the handshake completing (registerUIAbilityStage) makes the
     //    id ready and the next drain replays in FIFO order and empties its
     //    queue.
-    openharmony_ability::register_ui_ability_stage(HELD_ID);
-    assert!(openharmony_ability::is_window_ready(HELD_ID));
-    drain_ready_pending_window_ops();
+    test_unregister_pending_float(HELD_ID);
+    assert!(test_is_window_ready(HELD_ID));
+    test_drain_ready_pending_window_ops();
     assert_eq!(
       *order.lock().expect("order log poisoned"),
       vec![1, 2],
@@ -3241,11 +3329,11 @@ mod tests {
     );
     let drained_removed = !queue().contains_key(&HELD_ID);
     assert!(drained_removed, "drained entry not removed");
-    openharmony_ability::unregister_pending_ui_ability(HELD_ID);
+    test_unregister_pending_float(HELD_ID);
 
     // 3. Drop: ops still queued for a handle that went away are discarded
     //    without running (Window::drop leg).
-    openharmony_ability::register_pending_ui_ability(DROPPED_ID);
+    test_register_pending_float(DROPPED_ID);
     let dropped_ran = Arc::new(AtomicBool::new(false));
     let flag = dropped_ran.clone();
     queue()
@@ -3256,7 +3344,7 @@ mod tests {
     assert!(!dropped_ran.load(Ordering::SeqCst), "dropped op ran");
     let dropped_removed = !queue().contains_key(&DROPPED_ID);
     assert!(dropped_removed, "dropped entry not removed");
-    openharmony_ability::unregister_pending_ui_ability(DROPPED_ID);
+    test_unregister_pending_float(DROPPED_ID);
   }
 
   // --- #168 (design D1): creation-attr seeding rides the existing
@@ -3275,7 +3363,7 @@ mod tests {
     const HELD_ID: i64 = i64::MAX - 11;
     // Idempotent reset so a previously failed run cannot leak registry
     // entries that would pin these ids as "not ready".
-    openharmony_ability::unregister_pending_ui_ability(HELD_ID);
+    test_unregister_pending_float(HELD_ID);
     drop_pending_window_ops(HELD_ID);
 
     let mut attrs = window::WindowAttributes::default();
@@ -3292,11 +3380,11 @@ mod tests {
     );
     assert!(!plan.maximized, "default maximized must not replay");
 
-    openharmony_ability::register_pending_ui_ability(HELD_ID);
-    assert!(!openharmony_ability::is_window_ready(HELD_ID));
+    test_register_pending_float(HELD_ID);
+    assert!(!test_is_window_ready(HELD_ID));
     let ran = Arc::new(AtomicBool::new(false));
     let flag = ran.clone();
-    dispatch_or_queue_op(
+    test_dispatch_or_queue_op(
       HELD_ID,
       Box::new(move || flag.store(true, Ordering::SeqCst)),
     );
@@ -3310,15 +3398,15 @@ mod tests {
       Some(1),
       "not-ready seed must hold exactly one queued op"
     );
-    drain_ready_pending_window_ops();
+    test_drain_ready_pending_window_ops();
     assert!(
       !ran.load(Ordering::SeqCst),
       "seed ran while the creation handshake was pending"
     );
 
     // Handshake completes: the next drain replays the held seed.
-    openharmony_ability::register_ui_ability_stage(HELD_ID);
-    drain_ready_pending_window_ops();
+    test_unregister_pending_float(HELD_ID);
+    test_drain_ready_pending_window_ops();
     assert!(ran.load(Ordering::SeqCst), "held seed not replayed");
     // Gate F9 (test hygiene): bind before assert, guard released on the
     // semicolon -- a panic here must not poison PENDING_WINDOW_OPS.
@@ -3327,7 +3415,7 @@ mod tests {
       .expect("PENDING_WINDOW_OPS poisoned")
       .contains_key(&HELD_ID);
     assert!(!still_queued, "drained seed entry not removed");
-    openharmony_ability::unregister_pending_ui_ability(HELD_ID);
+    test_unregister_pending_float(HELD_ID);
     drop_pending_window_ops(HELD_ID);
   }
 
@@ -3518,15 +3606,15 @@ mod tests {
   #[test]
   fn ut_creation_seed_dispatches_inline_when_ready() {
     const READY_ID: i64 = i64::MAX - 12;
-    openharmony_ability::unregister_pending_ui_ability(READY_ID);
+    test_unregister_pending_float(READY_ID);
     drop_pending_window_ops(READY_ID);
     assert!(
-      openharmony_ability::is_window_ready(READY_ID),
+      test_is_window_ready(READY_ID),
       "unknown ids must read as ready"
     );
     let ran = Arc::new(AtomicBool::new(false));
     let flag = ran.clone();
-    dispatch_or_queue_op(
+    test_dispatch_or_queue_op(
       READY_ID,
       Box::new(move || flag.store(true, Ordering::SeqCst)),
     );
@@ -3565,12 +3653,12 @@ mod tests {
     const HIDING_ID: i64 = i64::MAX - 31;
     // Idempotent reset so a previously failed run cannot leak registry state
     // that would pin this id as "not ready" or hold stale ops.
-    openharmony_ability::unregister_pending_ui_ability(HIDING_ID);
+    test_unregister_pending_float(HIDING_ID);
     drop_pending_window_ops(HIDING_ID);
-    openharmony_ability::register_pending_ui_ability(HIDING_ID);
-    assert!(!openharmony_ability::is_window_ready(HIDING_ID));
+    test_register_pending_float(HIDING_ID);
+    assert!(!test_is_window_ready(HIDING_ID));
 
-    let mirror = Arc::new(WindowStateMirror::new(true));
+    let mirror = Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true));
     let window = Window {
       app: OpenHarmonyApp::new(),
       window_id: Some(HIDING_ID),
@@ -3613,7 +3701,7 @@ mod tests {
       Some(1),
       "sub-window set_visible(false) must queue the minimize (hide) dispatch — observable even with window_client: None (T28-1)"
     );
-    openharmony_ability::unregister_pending_ui_ability(HIDING_ID);
+    test_unregister_pending_float(HIDING_ID);
     drop_pending_window_ops(HIDING_ID);
   }
 
@@ -3628,12 +3716,12 @@ mod tests {
   #[test]
   fn ut_set_visible_false_main_window_no_dispatch_and_no_mirror_write() {
     const HIDING_ID: i64 = i64::MAX - 32;
-    openharmony_ability::unregister_pending_ui_ability(HIDING_ID);
+    test_unregister_pending_float(HIDING_ID);
     drop_pending_window_ops(HIDING_ID);
-    openharmony_ability::register_pending_ui_ability(HIDING_ID);
-    assert!(!openharmony_ability::is_window_ready(HIDING_ID));
+    test_register_pending_float(HIDING_ID);
+    assert!(!test_is_window_ready(HIDING_ID));
 
-    let mirror = Arc::new(WindowStateMirror::new(true));
+    let mirror = Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true));
     let window = Window {
       app: OpenHarmonyApp::new(),
       window_id: Some(HIDING_ID),
@@ -3672,7 +3760,7 @@ mod tests {
       !queued_ops,
       "UIAbility-window set_visible(false) must not queue any window op"
     );
-    openharmony_ability::unregister_pending_ui_ability(HIDING_ID);
+    test_unregister_pending_float(HIDING_ID);
     drop_pending_window_ops(HIDING_ID);
   }
 
@@ -3684,12 +3772,12 @@ mod tests {
   #[test]
   fn ut_set_visible_true_sub_window_queues_show_and_restores_visible_mirror() {
     const SHOWING_ID: i64 = i64::MAX - 33;
-    openharmony_ability::unregister_pending_ui_ability(SHOWING_ID);
+    test_unregister_pending_float(SHOWING_ID);
     drop_pending_window_ops(SHOWING_ID);
-    openharmony_ability::register_pending_ui_ability(SHOWING_ID);
-    assert!(!openharmony_ability::is_window_ready(SHOWING_ID));
+    test_register_pending_float(SHOWING_ID);
+    assert!(!test_is_window_ready(SHOWING_ID));
 
-    let mirror = Arc::new(WindowStateMirror::new(true));
+    let mirror = Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true));
     mirror.visible.store(false, Ordering::Release);
     let window = Window {
       app: OpenHarmonyApp::new(),
@@ -3731,7 +3819,7 @@ mod tests {
       Some(1),
       "sub-window set_visible(true) must queue the show dispatch even with window_client: None (T1 deferred leg)"
     );
-    openharmony_ability::unregister_pending_ui_ability(SHOWING_ID);
+    test_unregister_pending_float(SHOWING_ID);
     drop_pending_window_ops(SHOWING_ID);
   }
 
@@ -3752,13 +3840,13 @@ mod tests {
   fn ut_set_resizable_ui_ability_window_no_decoration_dispatch_drag_leg_once() {
     const MAIN_ID: i64 = i64::MAX - 34;
     const SUB_ID: i64 = i64::MAX - 35;
-    openharmony_ability::unregister_pending_ui_ability(MAIN_ID);
-    openharmony_ability::unregister_pending_ui_ability(SUB_ID);
+    test_unregister_pending_float(MAIN_ID);
+    test_unregister_pending_float(SUB_ID);
     drop_pending_window_ops(MAIN_ID);
     drop_pending_window_ops(SUB_ID);
-    openharmony_ability::register_pending_ui_ability(MAIN_ID);
-    openharmony_ability::register_pending_ui_ability(SUB_ID);
-    assert!(!openharmony_ability::is_window_ready(MAIN_ID));
+    test_register_pending_float(MAIN_ID);
+    test_register_pending_float(SUB_ID);
+    assert!(!test_is_window_ready(MAIN_ID));
 
     let make_window = |id: i64, kind: OHOSWindowKind| Window {
       app: OpenHarmonyApp::new(),
@@ -3767,7 +3855,7 @@ mod tests {
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
       runtime: BridgeExecutor::new(),
-      mirror: Arc::new(WindowStateMirror::new(true)),
+      mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true)),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
@@ -3815,8 +3903,8 @@ mod tests {
       "a sub-window keeps the dual dispatch (decoration bit + drag leg), both via the deferred legs"
     );
 
-    openharmony_ability::unregister_pending_ui_ability(MAIN_ID);
-    openharmony_ability::unregister_pending_ui_ability(SUB_ID);
+    test_unregister_pending_float(MAIN_ID);
+    test_unregister_pending_float(SUB_ID);
     drop_pending_window_ops(MAIN_ID);
     drop_pending_window_ops(SUB_ID);
   }
@@ -3838,13 +3926,13 @@ mod tests {
     const DEFAULT_ID: i64 = i64::MAX - 37;
     // Idempotent reset so a previously failed run cannot leak registry state
     // that would pin these ids as "not ready" or hold stale ops.
-    openharmony_ability::unregister_pending_ui_ability(SEED_ID);
-    openharmony_ability::unregister_pending_ui_ability(DEFAULT_ID);
+    test_unregister_pending_float(SEED_ID);
+    test_unregister_pending_float(DEFAULT_ID);
     drop_pending_window_ops(SEED_ID);
     drop_pending_window_ops(DEFAULT_ID);
-    openharmony_ability::register_pending_ui_ability(SEED_ID);
-    openharmony_ability::register_pending_ui_ability(DEFAULT_ID);
-    assert!(!openharmony_ability::is_window_ready(SEED_ID));
+    test_register_pending_float(SEED_ID);
+    test_register_pending_float(DEFAULT_ID);
+    assert!(!test_is_window_ready(SEED_ID));
 
     let make_window = |id: i64| Window {
       app: OpenHarmonyApp::new(),
@@ -3853,7 +3941,7 @@ mod tests {
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
       runtime: BridgeExecutor::new(),
-      mirror: Arc::new(WindowStateMirror::new(true)),
+      mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true)),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
@@ -3897,8 +3985,8 @@ mod tests {
       "default attrs must plan zero seeds (the two ops above are the two legs, not stray traffic)"
     );
 
-    openharmony_ability::unregister_pending_ui_ability(SEED_ID);
-    openharmony_ability::unregister_pending_ui_ability(DEFAULT_ID);
+    test_unregister_pending_float(SEED_ID);
+    test_unregister_pending_float(DEFAULT_ID);
     drop_pending_window_ops(SEED_ID);
     drop_pending_window_ops(DEFAULT_ID);
   }
@@ -3916,10 +4004,10 @@ mod tests {
     const FOCUS_ID: i64 = i64::MAX - 38;
     // Idempotent reset so a previously failed run cannot leak registry state
     // that would pin this id as "not ready" or hold stale ops.
-    openharmony_ability::unregister_pending_ui_ability(FOCUS_ID);
+    test_unregister_pending_float(FOCUS_ID);
     drop_pending_window_ops(FOCUS_ID);
-    openharmony_ability::register_pending_ui_ability(FOCUS_ID);
-    assert!(!openharmony_ability::is_window_ready(FOCUS_ID));
+    test_register_pending_float(FOCUS_ID);
+    assert!(!test_is_window_ready(FOCUS_ID));
 
     let make_window = |id: i64| Window {
       app: OpenHarmonyApp::new(),
@@ -3928,7 +4016,7 @@ mod tests {
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
       runtime: BridgeExecutor::new(),
-      mirror: Arc::new(WindowStateMirror::new(true)),
+      mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true)),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
@@ -3959,7 +4047,7 @@ mod tests {
       "focused(false) created while the handshake is pending must queue NO focus op (creation-time focus is ignored; runtime set_focusable is the only focusability control)"
     );
 
-    openharmony_ability::unregister_pending_ui_ability(FOCUS_ID);
+    test_unregister_pending_float(FOCUS_ID);
     drop_pending_window_ops(FOCUS_ID);
   }
 
@@ -3970,10 +4058,10 @@ mod tests {
   #[test]
   fn ut_runtime_set_focusable_still_queues_on_pending_window() {
     const RUNTIME_ID: i64 = i64::MAX - 39;
-    openharmony_ability::unregister_pending_ui_ability(RUNTIME_ID);
+    test_unregister_pending_float(RUNTIME_ID);
     drop_pending_window_ops(RUNTIME_ID);
-    openharmony_ability::register_pending_ui_ability(RUNTIME_ID);
-    assert!(!openharmony_ability::is_window_ready(RUNTIME_ID));
+    test_register_pending_float(RUNTIME_ID);
+    assert!(!test_is_window_ready(RUNTIME_ID));
 
     let make_window = |id: i64| Window {
       app: OpenHarmonyApp::new(),
@@ -3982,7 +4070,7 @@ mod tests {
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
       runtime: BridgeExecutor::new(),
-      mirror: Arc::new(WindowStateMirror::new(true)),
+      mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true)),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
@@ -4010,7 +4098,7 @@ mod tests {
       "runtime set_focusable(false) must still queue exactly one deferred op while the bridge client is unavailable (the revert only removes the creation-time leg)"
     );
 
-    openharmony_ability::unregister_pending_ui_ability(RUNTIME_ID);
+    test_unregister_pending_float(RUNTIME_ID);
     drop_pending_window_ops(RUNTIME_ID);
   }
 
@@ -4044,8 +4132,8 @@ mod tests {
     };
     // Idempotent reset so a previously failed run cannot leak registry
     // entries that would pin these ids as "not ready".
-    openharmony_ability::unregister_pending_ui_ability(HELD_ID);
-    openharmony_ability::unregister_pending_ui_ability(DEGRADED_ID);
+    test_unregister_pending_float(HELD_ID);
+    test_unregister_pending_float(DEGRADED_ID);
     drop_pending_window_ops(HELD_ID);
     drop_pending_window_ops(DEGRADED_ID);
 
@@ -4054,8 +4142,8 @@ mod tests {
     // Leg 1 -- hold: bridge down + handshake pending -> the op must be held,
     // exactly the spec scenario (with_always_on_top(true) while the client
     // is not yet ready SHALL queue).
-    openharmony_ability::register_pending_ui_ability(HELD_ID);
-    assert!(!openharmony_ability::is_window_ready(HELD_ID));
+    test_register_pending_float(HELD_ID);
+    assert!(!test_is_window_ready(HELD_ID));
     let replayed = Arc::new(AtomicBool::new(false));
     let flag = replayed.clone();
     let resolve = bridge_up.clone();
@@ -4068,6 +4156,8 @@ mod tests {
         }
       },
       &BridgeExecutor::new(),
+      test_is_window_ready,
+      |_| false,
       HELD_ID,
       "ut_deferred_seed",
       move |_| async move {
@@ -4092,9 +4182,9 @@ mod tests {
     // Leg 2 -- replay: the bridge resolves + the handshake completes -> the
     // drain runs the op, which resolves the client and dispatches.
     bridge_up.store(true, Ordering::SeqCst);
-    openharmony_ability::register_ui_ability_stage(HELD_ID);
-    assert!(openharmony_ability::is_window_ready(HELD_ID));
-    drain_ready_pending_window_ops();
+    test_unregister_pending_float(HELD_ID);
+    assert!(test_is_window_ready(HELD_ID));
+    test_drain_ready_pending_window_ops();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while !replayed.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
       std::thread::sleep(std::time::Duration::from_millis(10));
@@ -4105,29 +4195,31 @@ mod tests {
     );
     let replay_removed = queue().contains_key(&HELD_ID);
     assert!(!replay_removed, "the replayed entry must be removed");
-    openharmony_ability::unregister_pending_ui_ability(HELD_ID);
+    test_unregister_pending_float(HELD_ID);
 
     // Leg 3 -- degraded: the bridge never resolves. The op still runs at
     // replay (the queue is emptied, no stranded entry) and the client-less
     // body degrades to the structured warn -- no dispatch, no panic.
-    openharmony_ability::register_pending_ui_ability(DEGRADED_ID);
+    test_register_pending_float(DEGRADED_ID);
     enqueue_deferred_window_op(
       || None::<DeferredSeedClient>,
       &BridgeExecutor::new(),
+      test_is_window_ready,
+      |_| false,
       DEGRADED_ID,
       "ut_deferred_seed_degraded",
       |_| async move {
         panic!("the degraded leg must never build a future");
       },
     );
-    openharmony_ability::register_ui_ability_stage(DEGRADED_ID);
-    drain_ready_pending_window_ops();
+    test_unregister_pending_float(DEGRADED_ID);
+    test_drain_ready_pending_window_ops();
     let degraded_stranded = queue().contains_key(&DEGRADED_ID);
     assert!(
       !degraded_stranded,
       "the degraded leg must not strand its queue entry"
     );
-    openharmony_ability::unregister_pending_ui_ability(DEGRADED_ID);
+    test_unregister_pending_float(DEGRADED_ID);
   }
 
   /// UT for #168 (replay half decision record): fullscreen and maximized are
@@ -4263,15 +4355,16 @@ mod tests {
   // only records per-window system truth for the event-loop drain.
 
   /// UT for #173: WindowStateMirror::new seeds the focused bit from the
-  /// HAS_FOCUS snapshot taken at mirror registration time.
+  /// caller-supplied flag; Window::new derives that flag from the focus
+  /// snapshot via `window_seeds_focused` (covered in event_loop tests).
   #[test]
   fn ut_window_state_mirror_seeds_focused_bit() {
     assert!(
-      WindowStateMirror::new(true).focused.load(Ordering::SeqCst),
+      WindowStateMirror::new(OHOSWindowKind::SubWindow, true).focused.load(Ordering::SeqCst),
       "new(true) must seed focused"
     );
     assert!(
-      !WindowStateMirror::new(false).focused.load(Ordering::SeqCst),
+      !WindowStateMirror::new(OHOSWindowKind::SubWindow, false).focused.load(Ordering::SeqCst),
       "new(false) must seed unfocused"
     );
   }
@@ -4287,7 +4380,7 @@ mod tests {
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner());
     const SENTINEL: i64 = i64::MAX - 3;
-    let mirror = Arc::new(WindowStateMirror::new(false));
+    let mirror = Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, false));
     WINDOW_MIRRORS
       .lock()
       .expect("WINDOW_MIRRORS poisoned")
@@ -4360,5 +4453,54 @@ mod destroy_failure_tests {
     // Serialized against the enqueue test, so this observes either the
     // cold-start empty queue or the post-drain empty queue.
     assert!(drain_destroy_failures().is_empty());
+  }
+}
+
+#[cfg(test)]
+mod create_geometry_tests {
+  use super::*;
+
+  #[test]
+  fn size_only_keeps_position_none() {
+    let (size, position) = window_create_geometry(
+      Some(Size::Logical(crate::dpi::LogicalSize::new(320.0, 200.0))),
+      None,
+      2.0,
+    );
+    let size = size.expect("size should be present");
+    assert_eq!((size.width, size.height), (640, 400));
+    assert_eq!(position, None);
+  }
+
+  #[test]
+  fn position_only_keeps_size_none_and_preserves_negative_coordinates() {
+    let (size, position) = window_create_geometry(
+      None,
+      Some(Position::Logical(crate::dpi::LogicalPosition::new(
+        -10.0, 30.0,
+      ))),
+      2.0,
+    );
+    assert!(size.is_none());
+    assert_eq!(position, Some(WindowPosition { x: -20, y: 60 }));
+  }
+
+  #[test]
+  fn unspecified_geometry_stays_none() {
+    let (size, position) = window_create_geometry(None, None, 1.9);
+    assert!(size.is_none());
+    assert!(position.is_none());
+  }
+
+  #[test]
+  fn physical_geometry_is_not_rescaled() {
+    let (size, position) = window_create_geometry(
+      Some(Size::Physical(PhysicalSize::new(300, 150))),
+      Some(Position::Physical(PhysicalPosition::new(-5, 7))),
+      2.0,
+    );
+    let size = size.expect("size should be present");
+    assert_eq!((size.width, size.height), (300, 150));
+    assert_eq!(position, Some(WindowPosition { x: -5, y: 7 }));
   }
 }

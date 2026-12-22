@@ -252,44 +252,27 @@ impl<T> Deref for EventLoop<T> {
 /// `set_theme_with_receipt` hands one receipt to the event loop alongside the
 /// theme change. On OHOS the actual `setColorMode` runs on a LATER ArkTS
 /// macrotask (`setTimeout(0)` in the plugin handler), so the bridge call
-/// itself can only report "accepted", not "applied". The event loop drains the
-/// deferred completion at the start of every `MainEvent` dispatch (the OHOS
-/// `apply_color_mode_completion` drain) and pops at most one queued receipt
-/// per completion (nothing when the queue is empty), FIFO by arrival:
+/// itself can only report "accepted", not "applied". The color-mode request
+/// is submitted through `AppControlClient::set_color_mode`, which correlates
+/// the deferred ArkTS completion with the request id, so the receipt fires
+/// exactly once for THIS call (no arrival-order queue, no TTL):
 ///
 /// - `true` — the deferred ArkTS tick executed the color mode change;
 /// - `false` — the tick reported a failure; the override has already been
 ///   rolled back to follow-system by the time the receipt fires, so the
 ///   closure sees the honest state and the JS caller can surface a real Err.
 ///
-/// `false` also fires immediately — never queued — when the bridge call
-/// itself was rejected synchronously (no main-thread Env, e.g. a
-/// worker-thread caller, or a bridge Err, e.g. a stale HAR): such a call can
-/// never produce a deferred completion, and the override is rolled back
-/// before the receipt fires, exactly as for a reported failure.
+/// `false` also fires immediately when the bridge call cannot be started at
+/// all (no bridge client / no active session, e.g. a stale HAR or a session
+/// that was never established): such a call can never produce a deferred
+/// completion, and the override is rolled back before the receipt fires,
+/// exactly as for a reported failure.
 ///
-/// Pairing is by arrival order, not call identity. The ability-side
-/// completion queue is FIFO with one verdict per notification, so two
-/// concurrent receipted calls each pair with their own completion; the
-/// remaining mispairing sources are (a) a bare completion — the native
-/// `set_theme` / window-level setTheme path, which records a completion
-/// that owns no receipt and pops the queue-head receipt when it is
-/// drained — and (b) a lost completion (a stale HAR that never notifies) —
-/// and (c) a delayed completion whose receipt was already TTL-reclaimed:
-/// it pops the next (younger) queued receipt. A receipt left unmatched
-/// stays queued until a later completion mispairs it or the 10s TTL
-/// reclaims it (the queue is thereby bounded), but mispairing before the
-/// TTL remains
-/// possible: the TTL is an age threshold, not a guarantee that a stale
-/// head receipt is reclaimed before the next completion pops it, so a
-/// cadence of calls between 5–10s apart can chain the mispairing
-/// indefinitely. Disclosed limitation;
-/// root fix = a call-id on the setColorMode wire (issue
-/// Eulogizethesun/tauri#264).
-///
-/// The closure MUST swallow its own send failure (the awaiting command side
-/// times out and drops its receiver — that is a normal, non-fatal outcome),
-/// so invoking a receipt can never panic the event loop.
+/// The receipt runs on the bridge executor task that received the
+/// correlated completion (or on the calling thread for a synchronous
+/// rejection), so the closure MUST swallow its own send failure (the
+/// awaiting command side times out and drops its receiver — that is a
+/// normal, non-fatal outcome) and must not panic.
 ///
 /// On platforms without the deferred-completion mechanism the alias exists
 /// (same shape on every target) but nothing accepts it: only the OHOS-gated
@@ -394,24 +377,22 @@ impl<T> EventLoopWindowTarget<T> {
   }
 
   /// Sets the theme for the application and hands the runtime one
-  /// [`ThemeReceipt`] that the event loop will fire with the deferred
-  /// completion verdict (`true` applied / `false` failed).
+  /// [`ThemeReceipt`] that fires with the deferred completion verdict
+  /// (`true` applied / `false` failed).
   ///
-  /// Ordering discipline: the full existing `set_theme` pipeline runs FIRST
-  /// on the same thread — on success the receipt is queued before this call
-  /// returns (so it is already in place by the time any later completion is
-  /// drained), and on synchronous rejection the receipt fires `false`
-  /// immediately and is never queued (such a call can never produce a
-  /// deferred completion).
+  /// Ordering discipline: the override mirror is written and the request is
+  /// submitted before this returns. On a synchronous rejection (no bridge
+  /// client) the override is rolled back and the receipt fires `false`
+  /// immediately before the return.
   ///
   /// ## Platform-specific
   ///
-  /// - **OHOS:** the deferred ArkTS `setColorMode` tick reports through the
-  ///   FIFO completion queue; a drained completion that carries a verdict
-  ///   pops the one queue-head receipt (`None` drains and empty-queue
-  ///   verdicts pop nothing) — see [`ThemeReceipt`].
+  /// - **OHOS:** the deferred ArkTS `setColorMode` verdict is correlated by
+  ///   request id through `AppControlClient::set_color_mode`; the receipt
+  ///   fires exactly once on the bridge executor with that verdict — see
+  ///   [`ThemeReceipt`].
   /// - **All other platforms:** unsupported (no deferred completion exists
-  ///   there); the method is absent so callers cannot queue a receipt that
+  ///   there); the method is absent so callers cannot hand a receipt that
   ///   would never fire.
   #[cfg(target_env = "ohos")]
   #[inline]

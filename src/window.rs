@@ -266,10 +266,11 @@ pub struct WindowAttributes {
   ///
   /// **Android / iOS:** Unsupported.
   ///
-  /// - **OHOS:** Creation-time `focused` is ignored. OpenHarmony has no
-  ///   "create unfocused but still focusable" expression, so the window keeps
-  ///   its system-default focusability (keyboard events and input-method
-  ///   binding work). To make the window persistently unfocusable, call
+  /// - **OHOS:** Creation-time `focused` is ignored: tao does not forward it
+  ///   to the platform even though openharmony-ability supports a creation
+  ///   focus option, so the window keeps its system-default focusability
+  ///   (keyboard events and input-method binding work). To make the window
+  ///   persistently unfocusable, call
   ///   [`Window::set_focusable`] with `false` after creation. Note that
   ///   [`Window::set_focus`] cannot transfer a sub-window's input focus (it
   ///   only raises the window).
@@ -352,13 +353,11 @@ impl WindowBuilder {
   /// ## Platform-specific
   ///
   /// - **OpenHarmony:** For windows created as additional UIAbilities the
-  ///   requested size travels through `startAbility` `StartOptions` and must
-  ///   be positive - a zero or negative value is rejected by the ArkTS
-  ///   handler. Because the spawn is asynchronous, that rejection happens
-  ///   after the creation call has already returned: it surfaces as a log
-  ///   line and a consumable record readable via
-  ///   `openharmony_ability::take_ui_ability_spawn_rejection(label)`, not as
-  ///   an `Err` from the builder.
+  ///   requested size travels through `WindowCreateParams` (independent
+  ///   `NativeWindowAbility` creation) and must be positive - a zero or
+  ///   negative value fails `WindowCreateParams` validation synchronously
+  ///   inside `create_os_window`, so it surfaces as an `Err` from the builder
+  ///   instead of being sent to the ArkTS creation chain.
   ///
   /// [`Window::set_inner_size`]: crate::window::Window::set_inner_size
   #[inline]
