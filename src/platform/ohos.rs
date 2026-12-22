@@ -79,10 +79,9 @@ pub trait WindowExtOpenHarmony {
   /// main window an Ok resolve is unreachable, so there is no re-emitted
   /// `Destroyed` on that path). Failure has three legs: a window whose
   /// `window_id()` is `None` — a DEFENSIVE leg: every `Window::new` branch
-  /// assigns an id before the `Window` exists (bootstrap 0, `next_window_id`,
-  /// or the `create_os_window` pre-allocation; synchronous failures return
-  /// `Err` and never construct a `Window`, and an async spawn failure rolls
-  /// back with the id already assigned), so this arm cannot fire today —
+  /// assigns an id before the `Window` exists (bootstrap 0 or the
+  /// `create_os_window` pre-allocation; synchronous failures return `Err`
+  /// and never construct a `Window`), so this arm cannot fire today —
   /// fails before anything can be keyed; nothing is dispatched and that leg
   /// is log-only, with no enqueue and no safe sentinel (0 is the main
   /// window's REAL id); the embedding runtime observes the None id directly
@@ -190,6 +189,18 @@ pub use crate::platform_impl::OHOSWindowKind;
 /// `Event::WindowEvent::Destroyed`, not a drain function.
 pub use crate::platform_impl::drain_destroy_failures;
 
+/// Records the N-API main-thread `Env` for tao's synchronous bridge calls
+/// (the exit chain's `terminate`). Called by the embedding runtime from its
+/// NAPI initialization entry; tao calls [`clear_ohos_main_thread_env`] after
+/// terminating the app on exit. A raw embedder that never calls this function
+/// still receives `Event::LoopDestroyed` on exit, but the `terminate` call is
+/// skipped with a warning.
+pub use crate::platform_impl::set_ohos_main_thread_env;
+
+/// Clears the N-API main-thread `Env` recorded by [`set_ohos_main_thread_env`].
+/// tao calls it after the exit chain terminates the app; idempotent.
+pub use crate::platform_impl::clear_ohos_main_thread_env;
+
 pub trait EventLoopBuilderExtOpenHarmony {
   /// Associates the [`OpenHarmonyApp`] that was passed to `openharmony-ability::ability` with the event loop
   ///
@@ -227,9 +238,7 @@ impl<T> EventLoopBuilderExtOpenHarmony for EventLoopBuilder<T> {
 /// ```
 pub mod ability {
   #[doc(no_inline)]
-  pub use openharmony_ability::{
-    drain_pending_window_closes, drain_pending_window_status, OpenHarmonyApp,
-  };
+  pub use openharmony_ability::OpenHarmonyApp;
 
   #[doc(no_inline)]
   pub use openharmony_ability_derive::*;
