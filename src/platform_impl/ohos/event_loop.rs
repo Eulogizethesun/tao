@@ -512,16 +512,23 @@ impl Default for PlatformSpecificEventLoopAttributes {
 enum TerminateAttempt {
   /// `app.terminate` returned `Ok` -- stop retrying.
   Done,
-  /// The bridge session was already released (e.g. the last Ability was
-  /// destroyed by the system before this `MainEvent` dispatch ran).
-  /// `app.terminate` goes through `with_main_thread_bridge`, whose endpoint is
-  /// cleared on session release, so it can never succeed again; retrying on
-  /// every later `MainEvent` while `p.exit` stays set would only spam
-  /// warnings. Terminal state.
+  /// The bridge session was released before this `MainEvent` dispatch ran
+  /// (e.g. the last Ability was destroyed by the system first). `app.terminate`
+  /// goes through `with_main_thread_bridge`, whose endpoint is cleared on
+  /// session release, so it cannot succeed right now -- but this is not
+  /// terminal for the process: a new Ability can be created in the same
+  /// process and attach a fresh session, whose next `MainEvent` completes the
+  /// pending exit. Keep `p.exit` set and keep the process-global main-thread
+  /// Env (it may already belong to that fresh session); do not latch
+  /// `terminated`.
   SessionGone,
   /// `app.terminate` failed transiently -- retry on the next `MainEvent`.
   Retry,
 }
+
+/// Upper bound for `TerminateAttempt::Retry` so a persistent terminate error
+/// cannot re-run on every `MainEvent` forever (review finding: unbounded retry).
+const MAX_TERMINATE_RETRIES: u32 = 10;
 
 impl<T: 'static> EventLoop<T> {
   pub(crate) fn new(attributes: &PlatformSpecificEventLoopAttributes) -> Self {
@@ -543,6 +550,8 @@ impl<T: 'static> EventLoop<T> {
           exit: Cell::new(false),
           terminated: Cell::new(false),
           loop_destroyed_sent: Cell::new(false),
+          terminate_retries: Cell::new(0),
+          session_gone_logged: Cell::new(false),
           _marker: PhantomData,
         },
         _marker: PhantomData,
@@ -2019,18 +2028,31 @@ impl<T: 'static> EventLoop<T> {
             }
             TerminateAttempt::SessionGone => {
               // The bridge session is already gone (the last Ability was
-              // destroyed by the system before this dispatch ran, or the
-              // session was released). `app.terminate` can never succeed
-              // without the synchronous bridge endpoint, so stop retrying on
-              // every later MainEvent.
-              window_target.p.terminated.set(true);
-              super::clear_ohos_main_thread_env();
-              log::debug!("[tao-ohos] terminate skipped: bridge session already released");
+              // destroyed by the system before this dispatch ran). Do not latch
+              // `terminated` and do not clear the process-global main-thread
+              // Env: a new Ability created in the same process attaches a fresh
+              // session and re-publishes the Env, and the next MainEvent then
+              // completes the pending exit (p.exit stays set).
+              if !window_target.p.session_gone_logged.replace(true) {
+                log::debug!(
+                  "[tao-ohos] terminate deferred: bridge session already released; will retry when a session is active again"
+                );
+              }
             }
             TerminateAttempt::Retry => {
               // Keep the env and retry on the next MainEvent instead of
               // turning a transient terminate error into a permanent one
-              // (p.exit stays set).
+              // (p.exit stays set). Bounded so a persistent failure cannot
+              // re-run on every MainEvent forever.
+              let retries = window_target.p.terminate_retries.get().saturating_add(1);
+              window_target.p.terminate_retries.set(retries);
+              if retries >= MAX_TERMINATE_RETRIES {
+                window_target.p.terminated.set(true);
+                log::warn!(
+                  "[tao-ohos] terminate failed {} times; giving up (p.exit stays set)",
+                  retries
+                );
+              }
             }
           }
         } else {
@@ -2092,6 +2114,12 @@ pub struct EventLoopWindowTarget<T: 'static> {
   /// fails and a later MainEvent retries it, LoopDestroyed is not delivered
   /// a second time.
   loop_destroyed_sent: Cell<bool>,
+  /// Number of `TerminateAttempt::Retry` outcomes so far (bounded by
+  /// `MAX_TERMINATE_RETRIES`).
+  terminate_retries: Cell<u32>,
+  /// Whether the deferred-terminate debug log (session already released) has
+  /// been emitted, so it is not repeated on every MainEvent.
+  session_gone_logged: Cell<bool>,
   _marker: std::marker::PhantomData<T>,
 }
 
