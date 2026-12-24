@@ -507,6 +507,22 @@ impl Default for PlatformSpecificEventLoopAttributes {
   }
 }
 
+/// Outcome of one exit-chain terminate attempt (design D9 / task 2.9).
+#[derive(Debug, PartialEq, Eq)]
+enum TerminateAttempt {
+  /// `app.terminate` returned `Ok` -- stop retrying.
+  Done,
+  /// The bridge session was already released (e.g. the last Ability was
+  /// destroyed by the system before this `MainEvent` dispatch ran).
+  /// `app.terminate` goes through `with_main_thread_bridge`, whose endpoint is
+  /// cleared on session release, so it can never succeed again; retrying on
+  /// every later `MainEvent` while `p.exit` stays set would only spam
+  /// warnings. Terminal state.
+  SessionGone,
+  /// `app.terminate` failed transiently -- retry on the next `MainEvent`.
+  Retry,
+}
+
 impl<T: 'static> EventLoop<T> {
   pub(crate) fn new(attributes: &PlatformSpecificEventLoopAttributes) -> Self {
     let (user_events_sender, user_events_receiver) = mpsc::channel();
@@ -1095,6 +1111,27 @@ impl<T: 'static> EventLoop<T> {
     }
     call_event_handler!(event_loop_cell, event::Event::LoopDestroyed);
     true
+  }
+
+  /// Runs one exit-chain terminate attempt with the session terminal check
+  /// (design D9 / task 2.9): when the bridge session has already been released
+  /// the synchronous bridge endpoint is gone, so `terminate` can never succeed
+  /// and the `p.exit` retry loop must stop instead of retrying on every later
+  /// `MainEvent`.
+  fn terminate_attempt(
+    app: &OpenHarmonyApp,
+    terminate: impl FnOnce() -> openharmony_ability::napi_ohos::Result<()>,
+  ) -> TerminateAttempt {
+    if app.with_active_bridge_session(|_| Ok(())).is_err() {
+      return TerminateAttempt::SessionGone;
+    }
+    match terminate() {
+      Ok(()) => TerminateAttempt::Done,
+      Err(e) => {
+        log::warn!("[tao-ohos] terminate failed: {:?}", e);
+        TerminateAttempt::Retry
+      }
+    }
   }
 
   /// Handle `MainEvent::LostFocus` (a per-UIAbility stage event,
@@ -1975,14 +2012,26 @@ impl<T: 'static> EventLoop<T> {
         // pending-exit flag, so any exit code requested by the app is
         // dropped here and the process always exits with 0.
         if let Some(env) = super::ohos_main_thread_env() {
-          if let Err(e) = app.terminate(&env, 0) {
-            // Keep the env and retry on the next MainEvent instead of
-            // turning a transient terminate error into a permanent one
-            // (p.exit stays set).
-            log::warn!("[tao-ohos] terminate failed: {:?}", e);
-          } else {
-            window_target.p.terminated.set(true);
-            super::clear_ohos_main_thread_env();
+          match Self::terminate_attempt(&app, || app.terminate(&env, 0)) {
+            TerminateAttempt::Done => {
+              window_target.p.terminated.set(true);
+              super::clear_ohos_main_thread_env();
+            }
+            TerminateAttempt::SessionGone => {
+              // The bridge session is already gone (the last Ability was
+              // destroyed by the system before this dispatch ran, or the
+              // session was released). `app.terminate` can never succeed
+              // without the synchronous bridge endpoint, so stop retrying on
+              // every later MainEvent.
+              window_target.p.terminated.set(true);
+              super::clear_ohos_main_thread_env();
+              log::debug!("[tao-ohos] terminate skipped: bridge session already released");
+            }
+            TerminateAttempt::Retry => {
+              // Keep the env and retry on the next MainEvent instead of
+              // turning a transient terminate error into a permanent one
+              // (p.exit stays set).
+            }
           }
         } else {
           // The env is published once from the NAPI init entry; once missing
@@ -4534,5 +4583,24 @@ mod terminate_close_tests {
     EventLoop::<()>::handle_window_close_requested(&cell, 7);
 
     assert_eq!(*seen.lock().expect("terminate sink poisoned"), vec![7]);
+  }
+
+  /// Task 2.9 terminal check: once the bridge session is gone (a fresh
+  /// `OpenHarmonyApp` has no active session), the exit chain must stop
+  /// retrying `terminate` on every later `MainEvent`; the terminate closure is
+  /// not even invoked because `with_main_thread_bridge` could never succeed.
+  #[test]
+  fn ut_terminate_attempt_stops_when_session_is_released() {
+    let app = OpenHarmonyApp::new();
+    let called = Cell::new(false);
+    let outcome = EventLoop::<()>::terminate_attempt(&app, || {
+      called.set(true);
+      Ok(())
+    });
+    assert_eq!(outcome, TerminateAttempt::SessionGone);
+    assert!(
+      !called.get(),
+      "terminate must not run without an active bridge session"
+    );
   }
 }
