@@ -2048,6 +2048,10 @@ impl<T: 'static> EventLoop<T> {
               window_target.p.terminate_retries.set(retries);
               if retries >= MAX_TERMINATE_RETRIES {
                 window_target.p.terminated.set(true);
+                // Latching `terminated` stops all further retries, so drop the process-global
+                // main-thread Env like the `Done` branch: a stale pointer must not outlive the
+                // N-API environment once the exit chain has stopped running.
+                super::clear_ohos_main_thread_env();
                 log::warn!(
                   "[tao-ohos] terminate failed {} times; giving up (p.exit stays set)",
                   retries
