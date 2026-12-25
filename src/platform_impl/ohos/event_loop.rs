@@ -518,16 +518,26 @@ enum TerminateAttempt {
   /// session release, so it cannot succeed right now -- but this is not
   /// terminal for the process: a new Ability can be created in the same
   /// process and attach a fresh session, whose next `MainEvent` completes the
-  /// pending exit. Keep `p.exit` set and keep the process-global main-thread
-  /// Env (it may already belong to that fresh session); do not latch
-  /// `terminated`.
+  /// pending exit. Keep `p.exit` set; do not latch `terminated`. The
+  /// process-global main-thread Env is left untouched too (the fresh session
+  /// publishes its own Env from `tauri_init_plugins` once it is ready).
   SessionGone,
-  /// `app.terminate` failed transiently -- retry on the next `MainEvent`.
+  /// `app.terminate` failed transiently -- retry on the next `MainEvent`
+  /// while the per-session retry budget lasts.
   Retry,
+  /// The retry budget (`MAX_TERMINATE_RETRIES`) for the current bridge
+  /// session generation is spent: `app.terminate` is not invoked on this
+  /// `MainEvent`. Not terminal either -- `p.exit` stays set and `terminated`
+  /// is not latched, so a later session generation (fresh budget) or a
+  /// released session (`SessionGone`) is still handled.
+  RetriesExhausted,
 }
 
-/// Upper bound for `TerminateAttempt::Retry` so a persistent terminate error
-/// cannot re-run on every `MainEvent` forever (review finding: unbounded retry).
+/// Upper bound for `TerminateAttempt::Retry` per bridge session generation so
+/// a persistent terminate error cannot re-run on every `MainEvent` forever
+/// (review finding: unbounded retry). The budget resets when a new session
+/// generation attaches (or the session is observed gone), so an exhausted
+/// generation never blocks the exit chain of a later session.
 const MAX_TERMINATE_RETRIES: u32 = 10;
 
 impl<T: 'static> EventLoop<T> {
@@ -551,6 +561,7 @@ impl<T: 'static> EventLoop<T> {
           terminated: Cell::new(false),
           loop_destroyed_sent: Cell::new(false),
           terminate_retries: Cell::new(0),
+          terminate_generation: Cell::new(None),
           session_gone_logged: Cell::new(false),
           _marker: PhantomData,
         },
@@ -1125,19 +1136,37 @@ impl<T: 'static> EventLoop<T> {
   /// Runs one exit-chain terminate attempt with the session terminal check
   /// (design D9 / task 2.9): when the bridge session has already been released
   /// the synchronous bridge endpoint is gone, so `terminate` can never succeed
-  /// and the `p.exit` retry loop must stop instead of retrying on every later
-  /// `MainEvent`.
+  /// right now and the attempt reports `SessionGone` (the loop keeps `p.exit`
+  /// set and retries once a fresh session is active again).
+  ///
+  /// The retry budget is tracked per bridge session generation: when the
+  /// active session's generation differs from `generation` (a new session
+  /// attached, possibly without any `MainEvent` observing the gap), the
+  /// counter starts from 0 for that session. Once `retries` reaches
+  /// `MAX_TERMINATE_RETRIES` the `terminate` closure is not invoked and
+  /// `RetriesExhausted` is returned until a new generation attaches.
   fn terminate_attempt(
     app: &OpenHarmonyApp,
+    retries: &Cell<u32>,
+    generation: &Cell<Option<u64>>,
     terminate: impl FnOnce() -> openharmony_ability::napi_ohos::Result<()>,
   ) -> TerminateAttempt {
-    if app.with_active_bridge_session(|_| Ok(())).is_err() {
-      return TerminateAttempt::SessionGone;
+    let current = match app.with_active_bridge_session(|bridge| Ok(bridge.session_generation())) {
+      Ok(value) => value,
+      Err(_) => return TerminateAttempt::SessionGone,
+    };
+    if generation.get() != Some(current) {
+      generation.set(Some(current));
+      retries.set(0);
+    }
+    if retries.get() >= MAX_TERMINATE_RETRIES {
+      return TerminateAttempt::RetriesExhausted;
     }
     match terminate() {
       Ok(()) => TerminateAttempt::Done,
       Err(e) => {
         log::warn!("[tao-ohos] terminate failed: {:?}", e);
+        retries.set(retries.get().saturating_add(1));
         TerminateAttempt::Retry
       }
     }
@@ -2021,7 +2050,12 @@ impl<T: 'static> EventLoop<T> {
         // pending-exit flag, so any exit code requested by the app is
         // dropped here and the process always exits with 0.
         if let Some(env) = super::ohos_main_thread_env() {
-          match Self::terminate_attempt(&app, || app.terminate(&env, 0)) {
+          match Self::terminate_attempt(
+            &app,
+            &window_target.p.terminate_retries,
+            &window_target.p.terminate_generation,
+            || app.terminate(&env, 0),
+          ) {
             TerminateAttempt::Done => {
               window_target.p.terminated.set(true);
               super::clear_ohos_main_thread_env();
@@ -2031,15 +2065,15 @@ impl<T: 'static> EventLoop<T> {
               // destroyed by the system before this dispatch ran). Do not latch
               // `terminated` and do not clear the process-global main-thread
               // Env: a new Ability created in the same process attaches a fresh
-              // session and re-publishes the Env, and the next MainEvent then
-              // completes the pending exit (p.exit stays set).
+              // session, publishes its own Env from `tauri_init_plugins`, and
+              // the next MainEvent then completes the pending exit (p.exit
+              // stays set).
               //
-              // The Retry budget belonged to the session that just went away:
-              // reset it here so a fresh session starts counting from 0
-              // instead of immediately hitting MAX_TERMINATE_RETRIES. Reset
-              // only on session-gone, never while a session is alive, or a
-              // persistent terminate error would retry forever.
+              // Clear the retry generation as well so the next attempt always
+              // starts from a fresh budget (generation values are monotonic,
+              // but clearing keeps the "no active session" state explicit).
               window_target.p.terminate_retries.set(0);
+              window_target.p.terminate_generation.set(None);
               if !window_target.p.session_gone_logged.replace(true) {
                 log::debug!(
                   "[tao-ohos] terminate deferred: bridge session already released; will retry when a session is active again"
@@ -2049,27 +2083,30 @@ impl<T: 'static> EventLoop<T> {
             TerminateAttempt::Retry => {
               // Keep the env and retry on the next MainEvent instead of
               // turning a transient terminate error into a permanent one
-              // (p.exit stays set). Bounded so a persistent failure cannot
-              // re-run on every MainEvent forever.
+              // (p.exit stays set). The budget is per bridge session
+              // generation (`terminate_attempt` resets it when a new session
+              // attaches), so an exhausted generation does not block a later
+              // session from completing the exit.
               //
               // Retry means a live session is attached again: re-arm the
               // one-shot deferred log so a later session-gone episode is
               // reported again (without repeating it on every MainEvent while
               // the session stays gone).
               window_target.p.session_gone_logged.set(false);
-              let retries = window_target.p.terminate_retries.get().saturating_add(1);
-              window_target.p.terminate_retries.set(retries);
+              let retries = window_target.p.terminate_retries.get();
               if retries >= MAX_TERMINATE_RETRIES {
-                window_target.p.terminated.set(true);
-                // Latching `terminated` stops all further retries, so drop the process-global
-                // main-thread Env like the `Done` branch: a stale pointer must not outlive the
-                // N-API environment once the exit chain has stopped running.
-                super::clear_ohos_main_thread_env();
                 log::warn!(
-                  "[tao-ohos] terminate failed {} times; giving up (p.exit stays set)",
+                  "[tao-ohos] terminate failed {} times for this bridge session; giving up until a new session attaches (p.exit stays set)",
                   retries
                 );
               }
+            }
+            TerminateAttempt::RetriesExhausted => {
+              // Budget for the current session generation is spent and the
+              // terminate closure was skipped. Not terminal: keep `p.exit` and
+              // the Env, do not latch `terminated` -- a new session generation
+              // resets the budget and the next MainEvent retries, and a
+              // released session still reports `SessionGone`.
             }
           }
         } else {
@@ -2126,14 +2163,25 @@ pub struct EventLoopWindowTarget<T: 'static> {
   /// Set once termination has been delivered (successfully terminated, or
   /// terminally unavailable main-thread Env) so later MainEvents do not
   /// re-dispatch LoopDestroyed or repeat the warning while p.exit stays set.
+  /// Never latched when the retry budget is exhausted: an exhausted session
+  /// generation only skips `app.terminate` (`RetriesExhausted`), so a later
+  /// session generation can still complete the pending exit.
   terminated: Cell<bool>,
   /// Set once the exit check dispatched LoopDestroyed, so when terminate()
   /// fails and a later MainEvent retries it, LoopDestroyed is not delivered
   /// a second time.
   loop_destroyed_sent: Cell<bool>,
-  /// Number of `TerminateAttempt::Retry` outcomes so far (bounded by
-  /// `MAX_TERMINATE_RETRIES`).
+  /// Number of failed `app.terminate` attempts for the bridge session
+  /// generation in `terminate_generation` (bounded by
+  /// `MAX_TERMINATE_RETRIES`). Reset to 0 when a new session generation
+  /// attaches or when the session is observed gone (`SessionGone`); once
+  /// `app.terminate` succeeds `terminated` is latched so the counter is no
+  /// longer consulted.
   terminate_retries: Cell<u32>,
+  /// Bridge session generation (`BridgeRuntime::session_generation`) that
+  /// `terminate_retries` is counting for; `None` until a session is observed
+  /// or after `SessionGone`. A different active generation resets the budget.
+  terminate_generation: Cell<Option<u64>>,
   /// Whether the deferred-terminate debug log (session already released) has
   /// been emitted, so it is not repeated on every MainEvent.
   session_gone_logged: Cell<bool>,
@@ -4630,15 +4678,18 @@ mod terminate_close_tests {
     assert_eq!(*seen.lock().expect("terminate sink poisoned"), vec![7]);
   }
 
-  /// Task 2.9 terminal check: once the bridge session is gone (a fresh
-  /// `OpenHarmonyApp` has no active session), the exit chain must stop
-  /// retrying `terminate` on every later `MainEvent`; the terminate closure is
-  /// not even invoked because `with_main_thread_bridge` could never succeed.
+  /// Task 2.9 session check: without an active bridge session (a fresh
+  /// `OpenHarmonyApp` has none) the exit-chain attempt reports `SessionGone`
+  /// and the terminate closure is not invoked, because `with_main_thread_bridge`
+  /// could never succeed; the loop keeps `p.exit` set so a fresh session's
+  /// next MainEvent completes the exit.
   #[test]
-  fn ut_terminate_attempt_stops_when_session_is_released() {
+  fn ut_terminate_attempt_reports_session_gone_without_active_session() {
     let app = OpenHarmonyApp::new();
+    let retries = Cell::new(0);
+    let generation = Cell::new(None);
     let called = Cell::new(false);
-    let outcome = EventLoop::<()>::terminate_attempt(&app, || {
+    let outcome = EventLoop::<()>::terminate_attempt(&app, &retries, &generation, || {
       called.set(true);
       Ok(())
     });
@@ -4646,6 +4697,12 @@ mod terminate_close_tests {
     assert!(
       !called.get(),
       "terminate must not run without an active bridge session"
+    );
+    assert_eq!(retries.get(), 0, "SessionGone must not spend retry budget");
+    assert_eq!(
+      generation.get(),
+      None,
+      "SessionGone must not record a retry generation"
     );
   }
 }
