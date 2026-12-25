@@ -2033,6 +2033,13 @@ impl<T: 'static> EventLoop<T> {
               // Env: a new Ability created in the same process attaches a fresh
               // session and re-publishes the Env, and the next MainEvent then
               // completes the pending exit (p.exit stays set).
+              //
+              // The Retry budget belonged to the session that just went away:
+              // reset it here so a fresh session starts counting from 0
+              // instead of immediately hitting MAX_TERMINATE_RETRIES. Reset
+              // only on session-gone, never while a session is alive, or a
+              // persistent terminate error would retry forever.
+              window_target.p.terminate_retries.set(0);
               if !window_target.p.session_gone_logged.replace(true) {
                 log::debug!(
                   "[tao-ohos] terminate deferred: bridge session already released; will retry when a session is active again"
@@ -2044,6 +2051,12 @@ impl<T: 'static> EventLoop<T> {
               // turning a transient terminate error into a permanent one
               // (p.exit stays set). Bounded so a persistent failure cannot
               // re-run on every MainEvent forever.
+              //
+              // Retry means a live session is attached again: re-arm the
+              // one-shot deferred log so a later session-gone episode is
+              // reported again (without repeating it on every MainEvent while
+              // the session stays gone).
+              window_target.p.session_gone_logged.set(false);
               let retries = window_target.p.terminate_retries.get().saturating_add(1);
               window_target.p.terminate_retries.set(retries);
               if retries >= MAX_TERMINATE_RETRIES {
