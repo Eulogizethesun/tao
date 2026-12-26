@@ -1151,9 +1151,26 @@ impl<T: 'static> EventLoop<T> {
     generation: &Cell<Option<u64>>,
     terminate: impl FnOnce() -> openharmony_ability::napi_ohos::Result<()>,
   ) -> TerminateAttempt {
-    let current = match app.with_active_bridge_session(|bridge| Ok(bridge.session_generation())) {
-      Ok(value) => value,
-      Err(_) => return TerminateAttempt::SessionGone,
+    let current = app
+      .with_active_bridge_session(|bridge| Ok(bridge.session_generation()))
+      .ok();
+    Self::terminate_attempt_with_generation(retries, generation, current, terminate)
+  }
+
+  /// Pure retry-budget state machine behind `terminate_attempt`: `current` is
+  /// the active bridge session generation (`None` when no session is active,
+  /// which reports `SessionGone` without touching the budget). Kept separate
+  /// so host tests can exercise `Retry` / `RetriesExhausted` and the
+  /// per-generation reset without a live N-API bridge session.
+  fn terminate_attempt_with_generation(
+    retries: &Cell<u32>,
+    generation: &Cell<Option<u64>>,
+    current: Option<u64>,
+    terminate: impl FnOnce() -> openharmony_ability::napi_ohos::Result<()>,
+  ) -> TerminateAttempt {
+    let current = match current {
+      Some(value) => value,
+      None => return TerminateAttempt::SessionGone,
     };
     if generation.get() != Some(current) {
       generation.set(Some(current));
@@ -4704,5 +4721,122 @@ mod terminate_close_tests {
       None,
       "SessionGone must not record a retry generation"
     );
+  }
+
+  fn terminate_err() -> openharmony_ability::napi_ohos::Result<()> {
+    Err(openharmony_ability::napi_ohos::Error::from_reason(
+      "transient terminate failure",
+    ))
+  }
+
+  /// Transient terminate errors spend the per-generation retry budget and
+  /// report `Retry`; a later success reports `Done`.
+  #[test]
+  fn ut_terminate_attempt_retries_transient_failure_then_done() {
+    let retries = Cell::new(0);
+    let generation = Cell::new(None);
+    let outcome = EventLoop::<()>::terminate_attempt_with_generation(
+      &retries,
+      &generation,
+      Some(7),
+      terminate_err,
+    );
+    assert_eq!(outcome, TerminateAttempt::Retry);
+    assert_eq!(retries.get(), 1, "a failed terminate spends one retry");
+    assert_eq!(generation.get(), Some(7), "generation is recorded");
+
+    let outcome =
+      EventLoop::<()>::terminate_attempt_with_generation(&retries, &generation, Some(7), || Ok(()));
+    assert_eq!(outcome, TerminateAttempt::Done);
+    assert_eq!(
+      generation.get(),
+      Some(7),
+      "a successful attempt keeps the generation"
+    );
+  }
+
+  /// Once the budget is spent for the current generation, `terminate` is not
+  /// invoked and `RetriesExhausted` is returned on every subsequent attempt.
+  #[test]
+  fn ut_terminate_attempt_exhausts_retry_budget_without_invoking_terminate() {
+    let retries = Cell::new(0);
+    let generation = Cell::new(None);
+    for attempt in 1..=MAX_TERMINATE_RETRIES {
+      let outcome = EventLoop::<()>::terminate_attempt_with_generation(
+        &retries,
+        &generation,
+        Some(3),
+        terminate_err,
+      );
+      assert_eq!(outcome, TerminateAttempt::Retry);
+      assert_eq!(retries.get(), attempt);
+    }
+    assert_eq!(retries.get(), MAX_TERMINATE_RETRIES);
+
+    let called = Cell::new(false);
+    let outcome =
+      EventLoop::<()>::terminate_attempt_with_generation(&retries, &generation, Some(3), || {
+        called.set(true);
+        Ok(())
+      });
+    assert_eq!(outcome, TerminateAttempt::RetriesExhausted);
+    assert!(
+      !called.get(),
+      "an exhausted generation must not invoke terminate again"
+    );
+    assert_eq!(
+      retries.get(),
+      MAX_TERMINATE_RETRIES,
+      "RetriesExhausted must not change the spent budget"
+    );
+  }
+
+  /// A new bridge session generation resets the exhausted budget so the exit
+  /// chain can complete after a fresh session attaches.
+  #[test]
+  fn ut_terminate_attempt_generation_change_resets_retry_budget() {
+    let retries = Cell::new(MAX_TERMINATE_RETRIES);
+    let generation = Cell::new(Some(7));
+    let outcome =
+      EventLoop::<()>::terminate_attempt_with_generation(&retries, &generation, Some(8), || Ok(()));
+    assert_eq!(outcome, TerminateAttempt::Done);
+    assert_eq!(
+      retries.get(),
+      0,
+      "a new session generation resets the retry budget"
+    );
+    assert_eq!(generation.get(), Some(8));
+
+    // A fresh generation that also fails starts its own budget at 1.
+    let retries = Cell::new(MAX_TERMINATE_RETRIES);
+    let generation = Cell::new(Some(9));
+    let outcome = EventLoop::<()>::terminate_attempt_with_generation(
+      &retries,
+      &generation,
+      Some(10),
+      terminate_err,
+    );
+    assert_eq!(outcome, TerminateAttempt::Retry);
+    assert_eq!(retries.get(), 1);
+    assert_eq!(generation.get(), Some(10));
+  }
+
+  /// A released session (`None` current generation) reports `SessionGone` even
+  /// when the previous generation had spent its whole budget, and does not
+  /// record or reset the generation/budget state.
+  #[test]
+  fn ut_terminate_attempt_session_gone_preserves_exhausted_budget() {
+    let retries = Cell::new(MAX_TERMINATE_RETRIES);
+    let generation = Cell::new(Some(4));
+    let called = Cell::new(false);
+    let outcome =
+      EventLoop::<()>::terminate_attempt_with_generation(&retries, &generation, None, || {
+        called.set(true);
+        Ok(())
+      });
+    assert_eq!(outcome, TerminateAttempt::SessionGone);
+    assert!(!called.get());
+    assert_eq!(retries.get(), MAX_TERMINATE_RETRIES);
+    assert_eq!(generation.get(), Some(4));
   }
 }
