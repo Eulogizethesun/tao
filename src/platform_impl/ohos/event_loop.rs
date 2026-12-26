@@ -1159,7 +1159,9 @@ impl<T: 'static> EventLoop<T> {
 
   /// Pure retry-budget state machine behind `terminate_attempt`: `current` is
   /// the active bridge session generation (`None` when no session is active,
-  /// which reports `SessionGone` without touching the budget). Kept separate
+  /// which reports `SessionGone` without touching the budget). The dispatch
+  /// layer (not this pure function) resets `retries` / `generation` and emits
+  /// the one-shot deferred-terminate debug log on `SessionGone`. Kept separate
   /// so host tests can exercise `Retry` / `RetriesExhausted` and the
   /// per-generation reset without a live N-API bridge session.
   fn terminate_attempt_with_generation(
